@@ -300,19 +300,26 @@ def container_action(container):
         else:
             cprint("\n⚠️ Invalid choice", Colors.YELLOW)
 
+VM_CONSOLE = 'socat -,raw,echo=0,escape=0x1d tcp:127.0.0.1:5000'
+
 def container_shell(container):
-    """cEOS containers use the EOS CLI, plain Linux nodes (label lab.kind=linux) get a shell."""
+    """Command to run inside the container: the EOS CLI for cEOS, a shell for plain Linux nodes
+    (label lab.kind=linux), the serial console of the VM for Silver Peak nodes (label lab.kind=vm)."""
     out = subprocess.run(['docker', 'inspect', '-f', '{{index .Config.Labels "lab.kind"}}', container],
                          capture_output=True, text=True).stdout.strip()
+    if out == 'vm':
+        return VM_CONSOLE
     return 'sh' if out == 'linux' else 'Cli'
 
 def connect(container, method, project):
     shell = container_shell(container)
+    if shell == VM_CONSOLE:
+        cprint("ℹ️  VM serial console. Press Enter to get the login prompt, Ctrl+] to leave.", Colors.YELLOW)
     if method == 'tmux':
         subprocess.Popen(['tmux', 'split-window', '-v', f"docker exec -it {container} {shell}"])
         subprocess.Popen(['tmux', 'select-layout', 'tiled'])
     else:
-        subprocess.run(['docker', 'exec', '-it', container, shell])
+        subprocess.run(['docker', 'exec', '-it', container] + shell.split())
 
 def show_tmux_cheat_sheet():
     sheet = "\n🎹 Tmux Cheat Sheet\n" + "-"*30 + """
