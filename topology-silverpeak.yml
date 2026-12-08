@@ -1,0 +1,29 @@
+management_network: a-135
+subnet_pool: 172.16.0.0/16
+
+# Virtual machines from qcow2 images, run by the qemu-node container (docker build -t qemu-node qemu-node).
+# image_dir is where the qcow2 files are (default /home/silverpeak).
+image_dir: /home/silverpeak
+vm_mgmt: nat                                    # nat (default): QEMU NAT + DHCP, internet access, no mgmt network needed
+                                                # macvlan: mgmt0 on the management network, you set the IP in the VM
+vm_mgmt_subnet: 172.30.99.0/24                  # optional: fixed subnet of the NAT bridge, so mgmt_ip below stays valid
+vm_nodes:
+  ORCH1:
+    image: Orchestrator-9.5.10.40076.qcow2      # only mgmt0
+    mgmt_ip: 172.30.99.10                       # the ECVs reach the Orchestrator here
+    publish: ["8443:443"]                       # optional: web UI on port 8443 of the Docker host
+  EC1:   ECV-9.5.9.2_104259.qcow2               # kind (ecv / orchestrator) is taken from the file name
+  EC2:
+    image: ECV-9.5.9.2_104259.qcow2
+    mgmt_ip: 172.30.99.20                       # optional: reserves this address in docker, nothing is set in the VM
+    vcpu: 4                                     # optional (defaults: ecv 4, orchestrator 4)
+    ram: 8192                                   # optional, MB (defaults: ecv 8192, orchestrator 16384)
+
+# Data interfaces: wan0, lan0, wan1, lan1 ...
+# Several lan interfaces are fine: lan0, lan1, lan2 ...
+connections:
+  - { device1: EC1,   intf1: wan0, device2: LEAF1A, intf2: Ethernet1 }
+  - { device1: EC1,   intf1: lan0, device2: LEAF1A, intf2: Ethernet2 }
+  - { device1: EC1,   intf1: lan1, device2: LEAF1A, intf2: Ethernet3 }
+  - { device1: EC2,   intf1: wan0, device2: LEAF1A, intf2: Ethernet4 }
+  - { device1: EC2,   intf1: lan0, device2: LEAF1A, intf2: Ethernet5 }

@@ -107,6 +107,7 @@ def validate_topology(topo):
             for (dev, intf), nums in used.items() if len(nums) > 1]
     if dups:
         raise ValueError("duplicate interface, an interface can only be used by one connection: " + "; ".join(dups))
+    validate_vm_nodes(topo)
     linux = normalize_linux_nodes(topo)
     for name, cfg in linux.items():
         labels = [c[i] for c in topo['connections']
@@ -116,6 +117,40 @@ def validate_topology(topo):
         for lbl in cfg.get('isolated', []) or []:
             if lbl not in labels:
                 raise ValueError(f"linux_nodes '{name}': isolated port '{lbl}' is not in its connections")
+
+
+def validate_vm_nodes(topo):
+    vm = normalize_vm_nodes(topo)
+    clash = sorted(set(vm) & set(normalize_linux_nodes(topo)))
+    if clash:
+        raise ValueError(f"'{', '.join(clash)}' is listed in both linux_nodes and vm_nodes")
+    subnet = topo.get('vm_mgmt_subnet')
+    if subnet:
+        try:
+            subnet = ipaddress.ip_network(str(subnet))
+        except ValueError:
+            raise ValueError(f"'vm_mgmt_subnet' {topo['vm_mgmt_subnet']} is not a valid subnet")
+    for name, cfg in vm.items():
+        if cfg.get('mgmt_ip'):
+            if cfg['mgmt'] == 'nat':
+                if not subnet:
+                    raise ValueError(f"vm_nodes '{name}': mgmt_ip in nat mode needs 'vm_mgmt_subnet' (the fixed subnet of the NAT network)")
+                if ipaddress.ip_address(str(cfg['mgmt_ip'])) not in subnet:
+                    raise ValueError(f"vm_nodes '{name}': mgmt_ip {cfg['mgmt_ip']} is not inside vm_mgmt_subnet {subnet}")
+        labels = [c[i] for c in topo['connections']
+                  for d, i in (('device1', 'intf1'), ('device2', 'intf2')) if c[d] == name]
+        kind = VM_KINDS[cfg['kind']]
+        for lbl in labels:
+            if lbl == 'mgmt0':
+                raise ValueError(f"vm_nodes '{name}': mgmt0 is connected to the management network automatically, remove it from the connections")
+            if not kind['data_ports']:
+                raise ValueError(f"vm_nodes '{name}': an {cfg['kind']} only uses mgmt0, remove its connection ({lbl})")
+            slot = vm_slot(lbl)
+            if slot is None:
+                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is not valid, use wan0, lan0, wan1, lan1 ...")
+            if slot > VM_MAX_SLOT:
+                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is above the supported maximum (slot {slot} > {VM_MAX_SLOT})")
+    return vm
 
 
 def get_existing_docker_subnets():
@@ -282,10 +317,16 @@ def describe_link(l):
     return f"{l['device1']} {l['intf1']} <-> {l['device2']} {l['intf2']}"
 
 
-def print_update_plan(links, removed, old_links, old_services, new_services=None):
+def print_update_plan(links, removed, old_links, old_services, new_services=None, vm_nodes=None):
     """Show what changes. Returns the list of devices that must be (re)created."""
     old_state = device_link_state(old_links)
     new_state = device_link_state(links)
+    # VM nodes without data links (an Orchestrator) still count as devices
+    for d, svc in (old_services or {}).items():
+        if (svc.get('labels') or {}).get('lab.kind') == 'vm':
+            old_state.setdefault(d, [])
+    for d in (vm_nodes or {}):
+        new_state.setdefault(d, [])
     added = [l for l in links if l['status'] == 'added']
     changed = [l for l in links if l['status'] == 'changed']
     old_by_net = {o['net_name']: o for o in old_links}
@@ -352,6 +393,135 @@ def linux_env(device, cfg, connections, ports=None):
     return env
 
 
+# ---------------------------------------------------------------------------------------------
+# VM nodes: qcow2 images (Silver Peak EdgeConnect virtual, Orchestrator) run inside a qemu-node container.
+# eth0 of the container (the management network) is the VM's mgmt0. Every link of the topology file
+# becomes one more VM NIC, placed in a fixed slot so the VM always sees the same NIC names:
+#   slot 0 = mgmt0 (eth0)   wan0 = slot 1   lan0 = slot 2   wan1 = slot 3   lan1 = slot 4   ...
+# ---------------------------------------------------------------------------------------------
+
+VM_IMAGE = 'qemu-node:latest'
+VM_DEFAULT_IMAGE_DIR = '/home/silverpeak'
+VM_MAX_SLOT = 20
+VM_NAT_NET = 'a-nat'   # sorts before linkNN so it becomes eth0 of the container
+VM_MGMT_MODES = ('nat', 'macvlan')
+VM_KINDS = {
+    'ecv':          {'vcpu': 4, 'ram': 8192,  'data_ports': True},
+    'orchestrator': {'vcpu': 4, 'ram': 16384, 'data_ports': False},
+}
+
+
+def normalize_vm_nodes(topo):
+    """vm_nodes: {EC1: {image: ECV-9.5.9.2_104259.qcow2}, ORCH1: Orchestrator-9.5.10.40076.qcow2}
+    A plain string is the image file. kind (ecv or orchestrator) is taken from the file name when not given.
+    Returns {name: settings dict} with 'kind' and 'image' filled in."""
+    raw = topo.get('vm_nodes') or {}
+    if not isinstance(raw, dict):
+        raise ValueError("'vm_nodes' must be a mapping of node name to settings (or image file name)")
+    default_mgmt = str(topo.get('vm_mgmt', 'nat'))
+    if default_mgmt not in VM_MGMT_MODES:
+        raise ValueError(f"'vm_mgmt' must be one of {', '.join(VM_MGMT_MODES)}")
+    nodes = {}
+    for name, cfg in raw.items():
+        if isinstance(cfg, str):
+            cfg = {'image': cfg}
+        elif not isinstance(cfg, dict):
+            raise ValueError(f"vm_nodes '{name}': settings must be a mapping or an image file name")
+        cfg = dict(cfg)
+        if not cfg.get('image'):
+            raise ValueError(f"vm_nodes '{name}': 'image' (the qcow2 file) is required")
+        kind = cfg.get('kind')
+        if not kind:
+            low = str(cfg['image']).lower()
+            kind = 'orchestrator' if 'orchestrator' in low else ('ecv' if ('ecv' in low or 'ec-v' in low) else None)
+            if not kind:
+                raise ValueError(f"vm_nodes '{name}': cannot tell the kind from the file name, add 'kind: ecv' or 'kind: orchestrator'")
+        if kind not in VM_KINDS:
+            raise ValueError(f"vm_nodes '{name}': kind '{kind}' is not one of {', '.join(VM_KINDS)}")
+        cfg['kind'] = kind
+        cfg['mgmt'] = str(cfg.get('mgmt', default_mgmt))
+        if cfg['mgmt'] not in VM_MGMT_MODES:
+            raise ValueError(f"vm_nodes '{name}': mgmt '{cfg['mgmt']}' is not one of {', '.join(VM_MGMT_MODES)}")
+        cfg['_index'] = len(nodes) + 1   # order in the file, gives every NAT VM its own private subnet
+        nodes[str(name)] = cfg
+    return nodes
+
+
+def vm_slot(label):
+    """VM NIC slot of an interface label, or None when the label is not valid. mgmt0 is slot 0."""
+    m = re.fullmatch(r'(wan|lan)(\d+)', str(label))
+    if not m:
+        return None
+    n = int(m.group(2))
+    return 2 * n + (1 if m.group(1) == 'wan' else 2)
+
+
+def vm_label(slot):
+    if slot == 0:
+        return 'mgmt0'
+    return f"{'wan' if slot % 2 == 1 else 'lan'}{(slot - 1) // 2}"
+
+
+def vm_image_path(cfg, image_dir):
+    img = str(cfg['image'])
+    return img if os.path.isabs(img) else os.path.join(image_dir, img)
+
+
+def vm_slots(ports):
+    """Sorted VM NIC slots used by a node's data links (slot 0 = mgmt0 is always there)."""
+    return sorted(vm_slot(p) for p in (ports or []))
+
+
+def vm_env(device, cfg, ports=None):
+    ports = list(ports or [])
+    kind = VM_KINDS[cfg['kind']]
+    nat = cfg.get('mgmt') == 'nat'
+    slots = ['0=user' if nat else '0=eth0'] + [f"{vm_slot(p)}=eth{i+1}" for i, p in enumerate(ports)]
+    top = max([vm_slot(p) for p in ports] + [2 if kind['data_ports'] else 0])
+    env = {
+        # label=ethN of the container: same format as PORT_MAP of the Linux nodes (read back by --update)
+        'PORT_MAP': ' '.join(f"{p}=eth{i+1}" for i, p in enumerate(ports)),
+        'NIC_SLOTS': ' '.join(slots),
+        'VM_KIND': cfg['kind'],
+        'VCPU': str(cfg.get('vcpu') or max(kind['vcpu'], top + 2)),
+        'RAM': str(cfg.get('ram') or kind['ram']),
+        'MACHINE': str(cfg.get('machine', 'pc')),
+    }
+    if nat:
+        env['SLIRP_NET'] = f"10.0.{cfg.get('_index', 1) + 9}.0/24"
+        if cfg.get('hostfwd'):
+            env['HOSTFWD'] = ' '.join(str(x) for x in cfg['hostfwd'])
+    for key, var in (('disk_gb', 'DISK_GB'), ('nic_model', 'NIC_MODEL'), ('disk_bus', 'DISK_BUS')):
+        if cfg.get(key) is not None:
+            env[var] = str(cfg[key])
+    return env
+
+
+def vm_first_boot_help(vm_nodes, ports, names, project):
+    """Console and interface binding commands for new VM nodes. The EdgeConnect needs its logical
+    interfaces tied to the VM NICs once; the setting is stored on the VM disk."""
+    for name in names:
+        cfg = vm_nodes[name]
+        c = (f"$(docker ps -q --filter label=com.docker.compose.project={project} "
+             f"--filter label=com.docker.compose.service={name})")
+        print(f"🖥  {name} ({cfg['kind']}) first start:")
+        print(f"   console: docker exec -it {c} socat -,raw,echo=0,escape=0x1d tcp:127.0.0.1:5000   (Ctrl+] to leave)")
+        if cfg['mgmt'] == 'nat':
+            print(f"   mgmt0 is NATed by QEMU (DHCP gives {vm_env(name, cfg)['SLIRP_NET'].rsplit('.', 1)[0]}.15, no address to set). "
+                  "It reaches the internet and the other VM nodes. Web UI: https://<container IP> on the Docker host.")
+        else:
+            print("   Its mgmt0 is on the management network. Set its address inside the VM yourself.")
+        if cfg['kind'] == 'ecv':
+            used = sorted(set([0, 1, 2]) | set(vm_slots((ports or {}).get(name))))
+            print("   Log in (admin / admin), then bind the interfaces to the NICs once:")
+            print("      enable")
+            print("      configure terminal")
+            for sl in used:
+                print(f"      interface {vm_label(sl)} mac address eth{sl}")
+            print("      write memory")
+        print()
+
+
 ENTROPY_SCRIPTS = ('setup_entropy.sh', 'enable_entropy.sh')
 
 
@@ -373,7 +543,8 @@ def seed_startup_config(device, device_dir, flash_dir, reset):
         f.write(STARTUP_CONFIG)
 
 
-def generate_device_files(devices, connections, dry_run, reset_startup=False, linux_nodes=None, ports=None):
+def generate_device_files(devices, connections, dry_run, reset_startup=False, linux_nodes=None, ports=None,
+                          vm_nodes=None):
     """Build devices/<device>/flash/, which is bind-mounted as a whole onto /mnt/flash.
     ports: device -> ordered interface labels (eth1, eth2 ...). Defaults to the order in the file."""
     volume_paths = {}
@@ -393,8 +564,8 @@ def generate_device_files(devices, connections, dry_run, reset_startup=False, li
     os.makedirs('devices', exist_ok=True)
 
     for device, intfs in interface_mapping_per_device.items():
-        if device in (linux_nodes or {}):
-            continue  # plain Linux container, no cEOS flash/config needed
+        if device in (linux_nodes or {}) or device in (vm_nodes or {}):
+            continue  # plain Linux container or VM, no cEOS flash/config needed
         device_dir = os.path.join('devices', device)
         flash_dir = os.path.join(device_dir, 'flash')
         os.makedirs(flash_dir, exist_ok=True)
@@ -447,7 +618,7 @@ def select_ceos_image(auto, dry_run):
 
 
 def generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run, linux_nodes=None, connections=None,
-                     ports=None, write=True):
+                     ports=None, write=True, vm_nodes=None, image_dir=VM_DEFAULT_IMAGE_DIR, vm_mgmt_subnet=None):
     if dry_run:
         print("📝 Dry-run: would generate docker-compose.yml.")
         return
@@ -465,6 +636,42 @@ def generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run
     for device in devices:
         nets = [mgmt_net] + sorted(link['net_name'] for link in links if device in (link['device1'], link['device2']))
         paths = volume_paths.get(device, {})
+
+        if device in (vm_nodes or {}):
+            cfg = vm_nodes[device]
+            first = VM_NAT_NET if cfg['mgmt'] == 'nat' else mgmt_net
+            nets = [first] + nets[1:]
+            if cfg['mgmt'] == 'nat' and VM_NAT_NET not in compose['networks']:
+                nat = {'driver': 'bridge'}
+                if vm_mgmt_subnet:
+                    nat['ipam'] = {'config': [{'subnet': str(vm_mgmt_subnet)}]}
+                compose['networks'][VM_NAT_NET] = nat
+            if cfg.get('mgmt_ip'):
+                # only reserves the address in docker so no other container gets it; nothing is set inside the VM
+                vm_nets = {first: {'ipv4_address': str(cfg['mgmt_ip'])}}
+                vm_nets.update({n: {} for n in nets[1:]})
+            else:
+                vm_nets = nets
+            compose['services'][device] = {
+                'image': cfg.get('container_image', VM_IMAGE),
+                'hostname': device,
+                'labels': {'lab.kind': 'vm'},
+                'devices': ['/dev/kvm:/dev/kvm', '/dev/net/tun:/dev/net/tun'],
+                'cap_add': ['NET_ADMIN'],
+                'stop_grace_period': '120s',
+                'environment': vm_env(device, cfg, (ports or {}).get(device)),
+                'volumes': [
+                    {'type': 'bind', 'source': vm_image_path(cfg, image_dir), 'target': '/images/base.qcow2',
+                     'read_only': True},
+                    {'type': 'bind', 'source': os.path.abspath(os.path.join('devices', device, 'data')),
+                     'target': '/data'},
+                ],
+                'networks': vm_nets,
+            }
+            if cfg.get('publish'):
+                # optional host ports, e.g. ['8443:443']; the container forwards them into the VM
+                compose['services'][device]['ports'] = [str(x) for x in cfg['publish']]
+            continue
 
         if device in (linux_nodes or {}):
             cfg = linux_nodes[device] or {}
@@ -538,8 +745,12 @@ def choose_mode(args):
             sys.exit(0)
 
 
-def print_apply_commands(recreate, gone, removed, old_services=None, linux_nodes=None):
-    project = re.sub(r'[^a-z0-9_-]', '', os.path.basename(os.getcwd()).lower())
+def lab_project_name():
+    return re.sub(r'[^a-z0-9_-]', '', os.path.basename(os.getcwd()).lower())
+
+
+def print_apply_commands(recreate, gone, removed, old_services=None, linux_nodes=None, vm_nodes=None):
+    project = lab_project_name()
     old_services = old_services or {}
     # running Linux nodes whose settings are not on disk yet (started before the /config mount existed):
     # their pvlan settings are saved by hand once, before the node is recreated
@@ -563,6 +774,9 @@ def print_apply_commands(recreate, gone, removed, old_services=None, linux_nodes
         print("   All other devices keep running untouched.")
         if any(d in (linux_nodes or {}) for d in recreate):
             print("   Rebuild the pvlan-sw image first if you have not since the save/restore feature was added.")
+        if any(d in (vm_nodes or {}) for d in recreate):
+            print("   VM nodes keep their disk (devices/<node>/data). Save the VM configuration first ('write memory');")
+            print("   the guest is asked to shut down and Docker waits up to 2 minutes before it stops it.")
     if removed:
         print("\n🧹 Afterwards remove the networks of the deleted links (optional):")
         for o in removed:
@@ -595,6 +809,8 @@ def main():
     mode = choose_mode(args)
     existing_docker_subnets = get_existing_docker_subnets()
     linux_nodes = normalize_linux_nodes(topo)
+    vm_nodes = normalize_vm_nodes(topo)
+    image_dir = str(topo.get('image_dir', VM_DEFAULT_IMAGE_DIR))
     seen = {c[k] for c in connections for k in ('device1', 'device2')}
     for name in [n for n in linux_nodes if n not in seen]:
         print(f"⚠️  linux node '{name}' has no connection, it is left out. Add a link to it to create it.")
@@ -633,14 +849,26 @@ def main():
     for link in links:
         devices.setdefault(link['device1'], set()).add(link['intf1'])
         devices.setdefault(link['device2'], set()).add(link['intf2'])
+    for d in vm_nodes:
+        devices.setdefault(d, set())          # an Orchestrator has no data links but still exists
     ports = ports_per_device(links)
 
     if linux_nodes:
         print("\n🐧 Linux nodes: " + ", ".join(linux_nodes))
+    if vm_nodes:
+        print("\n🖥  VM nodes: " + ", ".join(f"{n} ({c['kind']})" for n, c in vm_nodes.items()))
+        for n, c in vm_nodes.items():
+            path = vm_image_path(c, image_dir)
+            if not os.path.isfile(path):
+                if args.dry_run:
+                    print(f"⚠️  {n}: image file {path} not found (dry-run, continuing)")
+                else:
+                    print(f"❌ {n}: image file {path} not found. Put the qcow2 there or set 'image_dir' in the topology file.")
+                    sys.exit(1)
     ceos_image = None
-    if any(d not in linux_nodes for d in devices):
+    if any(d not in linux_nodes and d not in vm_nodes for d in devices):
         old_ceos = [svc['image'] for svc in (old_services or {}).values()
-                    if (svc.get('labels') or {}).get('lab.kind') != 'linux' and svc.get('image')]
+                    if (svc.get('labels') or {}).get('lab.kind') not in ('linux', 'vm') and svc.get('image')]
         if old_ceos:
             ceos_image = old_ceos[0]
             print(f"\n✅ Keeping the cEOS image of the running lab: {ceos_image}")
@@ -652,24 +880,34 @@ def main():
         preview_paths = {d: {'flash': os.path.abspath(os.path.join('devices', d, 'flash'))} for d in devices}
         preview = generate_compose(devices, [dict(l) for l in links], mgmt_net, preview_paths, ceos_image,
                                    dry_run=False, linux_nodes=linux_nodes, connections=connections,
-                                   ports=ports, write=False)
-        recreate, gone = print_update_plan(links, removed, old_links, old_services, preview['services'])
+                                   ports=ports, write=False, vm_nodes=vm_nodes, image_dir=image_dir,
+                                   vm_mgmt_subnet=topo.get("vm_mgmt_subnet"))
+        recreate, gone = print_update_plan(links, removed, old_links, old_services, preview['services'],
+                                           vm_nodes=vm_nodes)
 
     if args.dry_run:
         print("\n📝 Dry-run completed successfully, nothing was written.")
         return
 
     volume_paths = generate_device_files(devices, connections, dry_run=False,
-                                         reset_startup=args.reset_startup, linux_nodes=linux_nodes, ports=ports)
+                                         reset_startup=args.reset_startup, linux_nodes=linux_nodes, ports=ports,
+                                         vm_nodes=vm_nodes)
     for d in devices:
         if d in linux_nodes:
             os.makedirs(os.path.join('devices', d, 'config'), exist_ok=True)
+        if d in vm_nodes:
+            os.makedirs(os.path.join('devices', d, 'data'), exist_ok=True)
     generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run=False,
-                     linux_nodes=linux_nodes, connections=connections, ports=ports)
+                     vm_mgmt_subnet=topo.get('vm_mgmt_subnet'),
+                     linux_nodes=linux_nodes, connections=connections, ports=ports,
+                     vm_nodes=vm_nodes, image_dir=image_dir)
 
     print("\n✅ docker-compose.yml generated successfully. 🎉\n")
+    new_vms = [n for n in vm_nodes if n not in (old_services or {})]
+    if new_vms:
+        vm_first_boot_help(vm_nodes, ports, new_vms, lab_project_name())
     if mode == 'update':
-        print_apply_commands(recreate, gone, removed, old_services, linux_nodes)
+        print_apply_commands(recreate, gone, removed, old_services, linux_nodes, vm_nodes)
         return
     print("👉 To start your lab:\n   docker-compose up -d\n\n👉 To tear it down:\n   docker-compose down\n")
     show = input("👀 Would you like to see the contents of docker-compose.yml? [y/N]: ").strip().lower()

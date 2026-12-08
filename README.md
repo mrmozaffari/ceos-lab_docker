@@ -36,6 +36,7 @@ It also detects existing `ceos` Docker images and allows the user to pick one in
     - [🔷  What is `TFA_VERSION=2`?](#--what-is-tfa_version2)
   - [🐳 Run the lab with Docker](#-run-the-lab-with-docker)
     - [🔬🧪 Name of the Lab](#-name-of-the-lab)
+  - [🖥 Silver Peak VM nodes](#-silver-peak-vm-nodes)
   - [🔁 Change a running lab](#-change-a-running-lab)
   - [🛑 Tear Down the Lab](#-tear-down-the-lab)
   - [🔄 Entropy and cEOS](#-entropy-and-ceos)
@@ -85,6 +86,7 @@ Downgrade/Install Docker on Ubuntu [Kernel Installation Instructions](KERNEL_INS
 - Detects existing Docker networks (subnets) to avoid conflicts.
 - Automatically assigns non-overlapping subnets to each link.
 - Lists available `ceos` / `ceos64` Docker images and lets you choose.
+- Runs Silver Peak EdgeConnect virtual and Orchestrator qcow2 images as `vm_nodes` (QEMU/KVM in a container).
 - Generates:
   - `docker-compose.yml` to deploy the topology.
   - `devices/<device>/ceos-config` and `EosIntfMapping.json` for each device.
@@ -280,6 +282,39 @@ docker-compose up -d
 
 The lab name is the folder name where `docker-compose.yml` resides.  
 You’ll need it for LLDP/MTU fixes.
+
+---
+
+## 🖥 Silver Peak VM nodes
+
+EdgeConnect virtual (ECV) and Orchestrator come as qcow2 disk images, not as container images. The `qemu-node`
+image runs one of them with QEMU/KVM and wires it into the lab like a cEOS. See `qemu-node/README.md`.
+
+```yaml
+image_dir: /home/silverpeak          # default
+vm_nodes:
+  ORCH1: Orchestrator-9.5.10.40076.qcow2
+  EC1:   ECV-9.5.9.2_104259.qcow2
+connections:
+  - { device1: EC1, intf1: wan0, device2: LEAF1A, intf2: Ethernet1 }
+  - { device1: EC1, intf1: lan0, device2: LEAF1A, intf2: Ethernet2 }
+  - { device1: EC1, intf1: lan1, device2: LEAF1A, intf2: Ethernet3 }
+```
+
+- `mgmt0` has two modes, set for all VM nodes with `vm_mgmt:` or per node with `mgmt:`:
+  - `nat` (default): QEMU NATs mgmt0 itself. The VM gets its address by DHCP from QEMU (10.0.10.15 for the first VM
+    node, 10.0.11.15 for the second ...), so nothing depends on which bridge Docker picks and no DHCP server is needed.
+    It reaches the internet and the other VM nodes. Every VM node sits on one lab bridge network (`a-nat`). Open the
+    web UI on the container IP from the Docker host, or add `publish: ["8443:443"]` to a node. ECV and Orchestrator
+    must be able to reach each other, so keep them in the same mode.
+  - `macvlan`: mgmt0 is on the management network like a cEOS. You set the IP inside the VM.
+  The optional `mgmt_ip` reserves the container address in docker. In `nat` mode it needs `vm_mgmt_subnet`
+  (for example `172.30.99.0/24`), which also gives the Orchestrator an address that stays the same on every deploy.
+- Data interfaces are `wan0`, `lan0`, `wan1`, `lan1` ... any number of them. An Orchestrator only has `mgmt0`.
+- Needs `/dev/kvm` on the Docker host and the image built once: `docker build -t qemu-node qemu-node`.
+- The qcow2 stays untouched. Each VM has its own disk in `devices/<node>/data/`, which survives `--update`.
+- After the first start run the interface binding commands the generator prints (once per VM).
+- Save the VM configuration (`write memory`) before recreating a VM node.
 
 ---
 
