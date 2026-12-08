@@ -288,7 +288,7 @@ You’ll need it for LLDP/MTU fixes.
 ## 🖥 Silver Peak VM nodes
 
 EdgeConnect virtual (ECV) and Orchestrator run from their qcow2 images in `qemu-node` containers and are wired in
-with `vm_nodes` and the normal `connections` list. Full guide: **[silverpeak.md](silverpeak.md)**. Example
+with `vm_nodes` and the normal `connections` list. Full guide: **[silverpeak.md](silverpeak.md)**. Any cEOS, Linux or VM port can also be connected to a Docker bridge that NATs to the outside with `{ device1: Internet-sw, intf1: Ethernet6, nat: true }`. Example
 topology: `topology-silverpeak.yml`. Container details: `qemu-node/README.md`.
 
 ```yaml

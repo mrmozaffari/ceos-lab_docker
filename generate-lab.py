@@ -97,11 +97,15 @@ def validate_topology(topo):
     if 'connections' not in topo or not isinstance(topo['connections'], list):
         raise ValueError("Missing or invalid 'connections' section")
     for conn in topo['connections']:
-        if not all(k in conn for k in ('device1', 'intf1', 'device2', 'intf2')):
+        if conn.get('nat'):
+            # one-ended link to a docker bridge that NATs to the outside: only device1 and intf1
+            if not all(k in conn for k in ('device1', 'intf1')) or 'device2' in conn or 'intf2' in conn:
+                raise ValueError(f"A 'nat: true' connection only has device1, intf1 and nat: {conn}")
+        elif not all(k in conn for k in ('device1', 'intf1', 'device2', 'intf2')):
             raise ValueError(f"Invalid connection entry: {conn}")
     used = defaultdict(list)
     for n, conn in enumerate(topo['connections'], 1):
-        for dev, intf in ((conn['device1'], conn['intf1']), (conn['device2'], conn['intf2'])):
+        for dev, intf in conn_ends(conn):
             used[(dev, intf)].append(n)
     dups = [f"{dev} {intf} (connections #{', #'.join(map(str, nums))})"
             for (dev, intf), nums in used.items() if len(nums) > 1]
@@ -110,8 +114,7 @@ def validate_topology(topo):
     validate_vm_nodes(topo)
     linux = normalize_linux_nodes(topo)
     for name, cfg in linux.items():
-        labels = [c[i] for c in topo['connections']
-                  for d, i in (('device1', 'intf1'), ('device2', 'intf2')) if c[d] == name]
+        labels = [i for c in topo['connections'] for d, i in conn_ends(c) if d == name]
         if not labels:
             continue      # not connected: main() warns and leaves it out
         for lbl in cfg.get('isolated', []) or []:
@@ -137,8 +140,7 @@ def validate_vm_nodes(topo):
                     raise ValueError(f"vm_nodes '{name}': mgmt_ip in nat mode needs 'vm_mgmt_subnet' (the fixed subnet of the NAT network)")
                 if ipaddress.ip_address(str(cfg['mgmt_ip'])) not in subnet:
                     raise ValueError(f"vm_nodes '{name}': mgmt_ip {cfg['mgmt_ip']} is not inside vm_mgmt_subnet {subnet}")
-        labels = [c[i] for c in topo['connections']
-                  for d, i in (('device1', 'intf1'), ('device2', 'intf2')) if c[d] == name]
+        labels = [i for c in topo['connections'] for d, i in conn_ends(c) if d == name]
         kind = VM_KINDS[cfg['kind']]
         for lbl in labels:
             if lbl == 'mgmt0':
@@ -196,15 +198,26 @@ def link_number(net_name):
 
 
 def conn_ends(conn):
+    """The (device, interface) ends of a topology connection. A 'nat: true' connection has only one."""
+    if conn.get('nat'):
+        return ((conn['device1'], conn['intf1']),)
     return ((conn['device1'], conn['intf1']), (conn['device2'], conn['intf2']))
+
+
+def link_ends(link):
+    """The ends of a link dict. A NAT link has no device2."""
+    ends = [(link['device1'], link['intf1'])]
+    if link.get('device2'):
+        ends.append((link['device2'], link['intf2']))
+    return ends
 
 
 def ports_per_device(links):
     """Ordered interface labels per device: eth1 is the first one, eth2 the second ..."""
     per = defaultdict(list)
     for link in sorted(links, key=lambda l: l['net_name']):
-        per[link['device1']].append(link['intf1'])
-        per[link['device2']].append(link['intf2'])
+        for dev, intf in link_ends(link):
+            per[dev].append(intf)
     return dict(per)
 
 
@@ -212,8 +225,8 @@ def device_link_state(links):
     """device -> [(net_name, label), ...] in eth order. Used to see which devices changed."""
     per = defaultdict(list)
     for link in sorted(links, key=lambda l: l['net_name']):
-        per[link['device1']].append((link['net_name'], link['intf1']))
-        per[link['device2']].append((link['net_name'], link['intf2']))
+        for dev, intf in link_ends(link):
+            per[dev].append((link['net_name'], intf))
     return dict(per)
 
 
@@ -228,6 +241,7 @@ def load_lab_state(compose_path='docker-compose.yml', devices_dir='devices'):
     services = comp.get('services') or {}
     mgmt_net = next((n for n, cfg in nets.items() if (cfg or {}).get('external')), None)
     link_nets = {}
+    nat_nets = {n for n, cfg in nets.items() if ((cfg or {}).get('labels') or {}).get('lab.nat')}
     for name, cfg in nets.items():
         ipam_cfg = (((cfg or {}).get('ipam') or {}).get('config') or [])
         if name.startswith('link') and ipam_cfg:
@@ -257,6 +271,12 @@ def load_lab_state(compose_path='docker-compose.yml', devices_dir='devices'):
     links = []
     for net, subnet in link_nets.items():
         ends = ends_by_net.get(net, [])
+        if net in nat_nets:
+            if len(ends) != 1:
+                raise ValueError(f"{net} has {len(ends)} endpoints, expected 1 (NAT link)")
+            links.append({'net_name': net, 'subnet': subnet, 'nat': True,
+                          'device1': ends[0][0], 'intf1': ends[0][1], 'device2': None, 'intf2': None})
+            continue
         if len(ends) != 2:
             raise ValueError(f"{net} has {len(ends)} endpoints, expected 2")
         links.append({'net_name': net, 'subnet': subnet,
@@ -279,16 +299,16 @@ def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
     for i, conn in enumerate(connections):
         key = frozenset(conn_ends(conn))
         for old in left:
-            if frozenset(((old['device1'], old['intf1']), (old['device2'], old['intf2']))) == key:
+            if frozenset(link_ends(old)) == key:
                 claimed[i], status[i] = old, 'kept'
                 left.remove(old)
                 break
     for i, conn in enumerate(connections):
         if claimed[i] is not None:
             continue
-        pair = frozenset((conn['device1'], conn['device2']))
+        pair = frozenset((conn['device1'], conn.get('device2')))
         for old in left:
-            if frozenset((old['device1'], old['device2'])) == pair:
+            if frozenset((old['device1'], old.get('device2'))) == pair and bool(old.get('nat')) == bool(conn.get('nat')):
                 claimed[i], status[i] = old, 'changed'
                 left.remove(old)
                 break
@@ -308,12 +328,14 @@ def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
         else:
             link = {'net_name': old['net_name'], 'subnet': old['subnet'], 'status': status[i]}
         link.update({'device1': conn['device1'], 'intf1': conn['intf1'],
-                     'device2': conn['device2'], 'intf2': conn['intf2']})
+                     'device2': conn.get('device2'), 'intf2': conn.get('intf2'), 'nat': bool(conn.get('nat'))})
         links.append(link)
     return links, left
 
 
 def describe_link(l):
+    if not l.get('device2'):
+        return f"{l['device1']} {l['intf1']} <-> NAT (docker bridge, internet through the host)"
     return f"{l['device1']} {l['intf1']} <-> {l['device2']} {l['intf2']}"
 
 
@@ -370,9 +392,9 @@ def linux_ports(device, connections):
     """Ordered list of the interface labels a device uses; label i becomes eth(i+1) in the container."""
     ports = []
     for conn in connections:
-        for dev_key, intf_key in (('device1', 'intf1'), ('device2', 'intf2')):
-            if conn[dev_key] == device:
-                ports.append(conn[intf_key])
+        for dev, intf in conn_ends(conn):
+            if dev == device:
+                ports.append(intf)
     return ports
 
 
@@ -582,8 +604,8 @@ def generate_device_files(devices, connections, dry_run, reset_startup=False, li
         interface_mapping_per_device.update(ports)
     else:
         for conn in connections:
-            for dev_key, intf_key in [('device1', 'intf1'), ('device2', 'intf2')]:
-                interface_mapping_per_device[conn[dev_key]].append(conn[intf_key])
+            for dev, intf in conn_ends(conn):
+                interface_mapping_per_device[dev].append(intf)
 
     if dry_run:
         print("📝 Dry-run: would generate device configs.")
@@ -660,6 +682,8 @@ def generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run
             'driver': 'bridge',
             'ipam': {'config': [{'subnet': str(link["subnet"])}]}
         }
+        if link.get('nat'):
+            compose['networks'][net_name]['labels'] = {'lab.nat': 'true'}
 
     for device in devices:
         nets = [mgmt_net] + sorted(link['net_name'] for link in links if device in (link['device1'], link['device2']))
@@ -777,6 +801,24 @@ def lab_project_name():
     return re.sub(r'[^a-z0-9_-]', '', os.path.basename(os.getcwd()).lower())
 
 
+def print_nat_help(links):
+    """Tell how to configure the device end of every NAT link. The container interface is under the control of
+    the device, so the address is set inside it (cEOS: no switchport + ip address, or keep it a switch port)."""
+    nats = [l for l in links if l.get('nat')]
+    if not nats:
+        return
+    print("🌐 NAT links (docker bridge, the Docker host translates to the outside):")
+    for l in nats:
+        net = ipaddress.ip_network(str(l['subnet']))
+        gw, first = net.network_address + 1, net.network_address + 2
+        print(f"   {l['device1']} {l['intf1']}: {net}, gateway {gw} (the Docker host). Docker gives the container {first}.")
+        print(f"      routed port:  no switchport / ip address {first}/{net.prefixlen}, default route via {gw}")
+        print(f"      Traffic from this {net} is translated by Docker. Traffic from other subnets that is routed through this")
+        print("      port is not, add on the Docker host: iptables -t nat -A POSTROUTING -s <subnet> -j MASQUERADE")
+        print("      and a return route to that subnet via " + str(first) + ", or keep the addresses inside this subnet.")
+    print()
+
+
 def print_apply_commands(recreate, gone, removed, old_services=None, linux_nodes=None, vm_nodes=None):
     project = lab_project_name()
     old_services = old_services or {}
@@ -840,7 +882,7 @@ def main():
     vm_nodes = normalize_vm_nodes(topo)
     check_vm_mgmt_ips(vm_nodes, mgmt_net)
     image_dir = str(topo.get('image_dir', VM_DEFAULT_IMAGE_DIR))
-    seen = {c[k] for c in connections for k in ('device1', 'device2')}
+    seen = {d for c in connections for d, _ in conn_ends(c)}
     for name in [n for n in linux_nodes if n not in seen]:
         print(f"⚠️  linux node '{name}' has no connection, it is left out. Add a link to it to create it.")
         del linux_nodes[name]
@@ -870,14 +912,15 @@ def main():
             links.append({
                 'net_name': link_net_name(idx),
                 'device1': link['device1'], 'intf1': link['intf1'],
-                'device2': link['device2'], 'intf2': link['intf2'],
+                'device2': link.get('device2'), 'intf2': link.get('intf2'),
+                'nat': bool(link.get('nat')),
                 'subnet': subnet
             })
 
     devices = {}
     for link in links:
-        devices.setdefault(link['device1'], set()).add(link['intf1'])
-        devices.setdefault(link['device2'], set()).add(link['intf2'])
+        for dev, intf in link_ends(link):
+            devices.setdefault(dev, set()).add(intf)
     for d in vm_nodes:
         devices.setdefault(d, set())          # an Orchestrator has no data links but still exists
     ports = ports_per_device(links)
@@ -932,6 +975,7 @@ def main():
                      vm_nodes=vm_nodes, image_dir=image_dir)
 
     print("\n✅ docker-compose.yml generated successfully. 🎉\n")
+    print_nat_help(links)
     new_vms = [n for n in vm_nodes if n not in (old_services or {})]
     if new_vms:
         vm_first_boot_help(vm_nodes, ports, new_vms, lab_project_name())

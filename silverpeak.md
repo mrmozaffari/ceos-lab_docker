@@ -74,6 +74,32 @@ cannot talk to its own macvlan children). Two ways around it: put the ECVs on ma
 Orchestrator on the NAT bridge. In NAT mode with `vm_mgmt_subnet` and `mgmt_ip` the Orchestrator has an address
 that is the same on every deploy.
 
+## 3b. Internet for the lab (NAT link)
+
+A connection with `nat: true` has only one end. The generator creates a Docker bridge network with just that port
+on it, and the Docker host translates traffic to the outside, like any container with internet access.
+
+```yaml
+connections:
+  - { device1: EC1, intf1: wan0, device2: Internet-sw, intf2: Ethernet3 }
+  - { device1: EC2, intf1: wan0, device2: Internet-sw, intf2: Ethernet4 }
+  - { device1: Internet-sw, intf1: Ethernet6, nat: true }     # to the Docker network behind the NAT
+```
+
+The generator prints the subnet, the gateway (the Docker host, `.1`) and the address Docker gave the container
+(`.2`). The device end is configured inside the device: on cEOS the port is a routed port, or a switch port in the
+same VLAN as the ECV wan ports.
+
+Which addresses the ECV wan0 interfaces use decides how much you have to do:
+
+| Design | What you do |
+|--------|-------------|
+| **Same subnet (simplest).** `Internet-sw` acts as an L2 switch: its ECV ports and the NAT port are in one VLAN. The ECV wan0 addresses come from the NAT subnet, with the Docker host `.1` as gateway | nothing on the host, Docker already translates that subnet |
+| **Routed.** `Internet-sw` routes between its own subnets and the NAT port | Docker does not translate other subnets. On the host: `iptables -t nat -A POSTROUTING -s <wan subnet> -j MASQUERADE` and a route `<wan subnet> via <the .2 address of Internet-sw>`. cEOS cannot do NAT itself |
+
+Notes: inbound connections from outside are not possible (publish ports if you need that), the NAT link is kept
+by `--update` like any other link, and `mgmt0` stays on the management network.
+
 ## 4. Deploy
 
 ```
@@ -132,6 +158,7 @@ Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator
 | `bind source path does not exist: .../devices/<node>/data` | create the folder (`mkdir -p`) or run the generator, which creates it |
 | mgmt0 shows `HW address: Unassigned`, zero counters | run the interface binding commands (section 5) |
 | `Invalid address ... does not belong to any of this network's subnets` | `mgmt_ip` is outside the docker subnet of the management network. Use an address inside it or remove `mgmt_ip` |
+| Devices behind a NAT link have no internet | the Docker host needs `net.ipv4.ip_forward=1` (Docker sets it), and for routed designs the masquerade rule and the return route in section 3b |
 | `Network is unreachable` in the ECV | no DHCP lease yet (wait), old image, or in macvlan mode no IP set |
 | `Permission denied` running the test script | `chmod +x` or run it with `sh` |
 | `exec: "Cli": executable file not found` | old `start-lab.py`, update it. VM nodes use the serial console |
