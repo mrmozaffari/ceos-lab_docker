@@ -411,6 +411,34 @@ VM_KINDS = {
 }
 
 
+def docker_network_subnets(name):
+    """Subnets of a docker network, or None when docker cannot tell (not installed, network missing)."""
+    try:
+        info = json.loads(subprocess.check_output(['docker', 'network', 'inspect', name],
+                                                  stderr=subprocess.DEVNULL).decode())[0]
+        return [ipaddress.ip_network(c['Subnet']) for c in (info.get('IPAM') or {}).get('Config') or [] if 'Subnet' in c]
+    except Exception:
+        return None
+
+
+def check_vm_mgmt_ips(vm_nodes, mgmt_net):
+    """A mgmt_ip on the management network must be inside the docker subnet of that network, otherwise
+    docker-compose fails at start with 'does not belong to any of this network's subnets'."""
+    wanted = {n: c['mgmt_ip'] for n, c in vm_nodes.items() if c.get('mgmt_ip') and c.get('mgmt') == 'macvlan'}
+    if not wanted:
+        return
+    subnets = docker_network_subnets(mgmt_net)
+    if not subnets:
+        return
+    for name, ip in wanted.items():
+        if not any(ipaddress.ip_address(str(ip)) in sn for sn in subnets):
+            print(f"❌ vm_nodes '{name}': mgmt_ip {ip} is not inside the docker subnet of {mgmt_net} "
+                  f"({', '.join(str(x) for x in subnets)}).")
+            print("   mgmt_ip only reserves an address in docker. Use one inside that subnet or remove it; "
+                  "the real IP of the VM is the one you set inside it.")
+            sys.exit(1)
+
+
 def normalize_vm_nodes(topo):
     """vm_nodes: {EC1: {image: ECV-9.5.9.2_104259.qcow2}, ORCH1: Orchestrator-9.5.10.40076.qcow2}
     A plain string is the image file. kind (ecv or orchestrator) is taken from the file name when not given.
@@ -810,6 +838,7 @@ def main():
     existing_docker_subnets = get_existing_docker_subnets()
     linux_nodes = normalize_linux_nodes(topo)
     vm_nodes = normalize_vm_nodes(topo)
+    check_vm_mgmt_ips(vm_nodes, mgmt_net)
     image_dir = str(topo.get('image_dir', VM_DEFAULT_IMAGE_DIR))
     seen = {c[k] for c in connections for k in ('device1', 'device2')}
     for name in [n for n in linux_nodes if n not in seen]:
