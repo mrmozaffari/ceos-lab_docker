@@ -19,8 +19,10 @@
 #   DISK_BUS     virtio (default), ide, sata
 #   USER_DATA    optional file that is put on a cdrom ISO as spcustom.yml (first boot file)
 #   EXTRA_ARGS   extra qemu arguments
+#   VNC          0 turns the VNC screen off (default: on, a unix socket /tmp/vnc.sock inside the container)
 # State lives in /data: the overlay disk (the base image is never changed).
 # Serial console: tcp port 5000 inside the container. QEMU monitor: /tmp/qemu-monitor.sock
+# Screen (VGA): VNC on the unix socket /tmp/vnc.sock, for images that only show their login on the display.
 set -e
 
 BASE_IMAGE="${BASE_IMAGE:-/images/base.qcow2}"
@@ -31,6 +33,7 @@ DISK_BUS="${DISK_BUS:-virtio}"
 MACHINE="${MACHINE:-pc}"
 DATA=/data
 MONITOR=/tmp/qemu-monitor.sock
+VNC_SOCK=/tmp/vnc.sock
 mkdir -p "$DATA"
 
 log() { echo "[qemu-node] $*"; }
@@ -121,6 +124,13 @@ while [ "$slot" -le "$MAXSLOT" ]; do
 done
 
 # 4. Start the VM and stop it gracefully when Docker sends SIGTERM
+# The screen is on a unix socket in the container (no network port, nothing is exposed). The serial console
+# stays as it is, so images with a serial login and images with a display-only login both work.
+VNC_ARGS=""
+if [ "${VNC:-1}" != "0" ]; then
+  rm -f "$VNC_SOCK"
+  VNC_ARGS="-vnc unix:$VNC_SOCK"
+fi
 log "starting VM: $VCPU vCPU, $RAM MB, machine $MACHINE, disk bus $DISK_BUS, NIC model $NIC_MODEL"
 ACCEL="-enable-kvm -cpu host"
 if [ -n "$SKIP_DEVICE_CHECK" ]; then ACCEL=""; fi
@@ -129,7 +139,7 @@ qemu-system-x86_64 $ACCEL -machine "$MACHINE" \
   -smp "$VCPU" -m "$RAM" \
   -display none -monitor "unix:$MONITOR,server,nowait" -serial tcp:0.0.0.0:5000,server=on,wait=off \
   -drive file="$OVERLAY",if=$DISK_BUS,format=qcow2 \
-  $SEED_ARGS $NETARGS $EXTRA_ARGS &
+  $VNC_ARGS $SEED_ARGS $NETARGS $EXTRA_ARGS &
 QPID=$!
 
 stop_vm() {

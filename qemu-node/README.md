@@ -85,6 +85,17 @@ docker exec -it <container> socat - unix-connect:/tmp/qemu-monitor.sock         
 ./qemu-test.sh clean
 ```
 
+## Screen (VNC)
+
+QEMU also serves the VM screen on a unix socket inside the container, `/tmp/vnc.sock` (no network port, nothing is
+exposed by Docker). This is for images that print their login only on the display, where the serial console stays
+blank. `VNC=0` turns it off. The serial console (tcp 5000) is unchanged, so both kinds of image work.
+
+`start-lab.py` (node menu, option 4) starts a relay on the Docker host from a TCP port (5900 and up) into that
+socket with `docker exec`, so any VNC client can connect. By default it listens on 127.0.0.1 only (use
+`ssh -L 5900:127.0.0.1:5900 user@dockerhost`), or on all interfaces if you answer y. The relay runs while the
+script runs. By hand: `docker exec -i <container> socat - UNIX-CONNECT:/tmp/vnc.sock`.
+
 ## NAT management (slot value `user`)
 
 `NIC_SLOTS="0=user 1=eth1 ..."` makes VM NIC 0 a QEMU user-mode NIC: QEMU runs a DHCP server (VM gets

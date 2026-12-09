@@ -147,6 +147,12 @@ The binding is stored on the VM disk, so it survives restarts and `--update`, bu
 One NIC (`mgmt0`). For web UI access from your network use `mgmt: macvlan` and set its IP in the VM console.
 Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator UIs as usual.
 
+Console: older images answer on the serial console (`start-lab.py`, node, Connect, press Enter). Newer ones (9.6.5
+was seen) show their login only on the screen, so the serial console stays blank. Use the graphical console:
+`start-lab.py`, node, option 4 (Graphical console). It prints the address of a VNC relay on the Docker host (or the
+`ssh -L` command to reach it) and you log in, set the hostname and the mgmt0 IP there. Both consoles are always
+available, nothing needs to be chosen per image.
+
 ## 7. Day 2
 
 | Task | How |
@@ -172,6 +178,7 @@ Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator
 | `Network is unreachable` in the ECV | no DHCP lease yet (wait), old image, or in macvlan mode no IP set |
 | `Permission denied` running the test script | `chmod +x` or run it with `sh` |
 | `exec: "Cli": executable file not found` | old `start-lab.py`, update it. VM nodes use the serial console |
+| Serial console is blank, pressing Enter does nothing | the image shows its login only on the screen. Use option 4 (Graphical console) in the `start-lab.py` node menu. If it says there is no screen socket, rebuild `qemu-node` and recreate the VM (`write memory` first) |
 | ECV cannot reach an Orchestrator on macvlan | see the limit in section 3 |
 | Orchestrator pings but port 443 is refused, `gms.service` stays `activating (start)` for many minutes, `server.log` shows `Failed to bind to 0.0.0.0/0.0.0.0:443 ... Permission denied` and `ORCHESTRATOR CRASHED` | Java runs as user `gms` and lacks the right to bind ports 80 and 443 (`CapEff` is all zeros in `/proc/<pid>/status`). Check `sudo getcap $(readlink -f /home/gms/gms/java/bin/java)`. If it is empty, run `sudo setcap cap_net_bind_service=+ep $(readlink -f /home/gms/gms/java/bin/java)` and `sudo systemctl restart gms`. If the restart hangs, `sudo pkill -9 -f VPAdmin` first. Fallback: `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0` (add it to `/etc/sysctl.d/` to keep it) |
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
-import os, subprocess, sys, signal, threading, time, re, shutil
+import os, subprocess, sys, signal, threading, time, re, shutil, socket
 from shutil import which
 
 # === COLORS ===
@@ -289,6 +289,7 @@ def container_menu(method, project):
             cprint("\n⚠️ Invalid choice", Colors.YELLOW)
 
 def container_action(container):
+    is_vm = container_kind(container) == 'vm'
     while True:
         is_running = container_is_running(container)
         print(f"\n📋 Actions for {container}:")
@@ -296,6 +297,9 @@ def container_action(container):
             print("  1. 🔗 Connect")
             print("  2. 🔄 Restart")
             print("  3. 🛑 Stop")
+            if is_vm:
+                shown = "  (relay running)" if container in VNC_PROXIES else ""
+                print(f"  4. 🖥  Graphical console (VNC){shown}")
         else:
             print("  1. 🔗 Connect (unavailable — stopped)")
             print("  2. 🔄 Restart")
@@ -311,6 +315,11 @@ def container_action(container):
                 stop_container(container)
             else:
                 start_container(container)
+        elif choice == '4' and is_running and is_vm:
+            vnc_console(container)
+        elif choice == 'x' and container in VNC_PROXIES:
+            stop_vnc_proxy(container)
+            cprint("✅ Screen relay stopped.", Colors.GREEN)
         elif choice == 'q':
             return
         else:
@@ -318,11 +327,134 @@ def container_action(container):
 
 VM_CONSOLE = 'socat -,raw,echo=0,escape=0x1d tcp:127.0.0.1:5000'
 
+# === VM SCREEN (VNC) ===
+# The qemu-node container serves the VM screen on a unix socket (/tmp/vnc.sock) inside the container, so
+# nothing is exposed by Docker. A small relay in this script listens on a TCP port of the Docker host and pipes
+# every connection into that socket with 'docker exec'. It runs as long as this script runs.
+VNC_SOCKET = '/tmp/vnc.sock'
+VNC_PROXIES = {}      # container -> {'port': int, 'bind': str, 'server': socket}
+
+def _vnc_relay(conn, container):
+    p = subprocess.Popen(['docker', 'exec', '-i', container, 'socat', '-', f'UNIX-CONNECT:{VNC_SOCKET}'],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def to_vm():
+        try:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                p.stdin.write(data)
+                p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=to_vm, daemon=True).start()
+    try:
+        while True:
+            data = os.read(p.stdout.fileno(), 65536)
+            if not data:
+                break
+            conn.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        p.terminate()
+
+def start_vnc_proxy(container, bind):
+    """Listen on the first free TCP port from 5900 up and relay it to the VM screen. Returns the port."""
+    server = None
+    for port in range(5900, 5960):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind((bind, port))
+        except OSError:
+            srv.close()
+            continue
+        server = srv
+        break
+    if server is None:
+        raise OSError("no free port between 5900 and 5959")
+    server.listen(5)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=_vnc_relay, args=(conn, container), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    VNC_PROXIES[container] = {'port': port, 'bind': bind, 'server': server}
+    return port
+
+def stop_vnc_proxy(container):
+    info = VNC_PROXIES.pop(container, None)
+    if info:
+        try:
+            info['server'].shutdown(socket.SHUT_RDWR)      # wakes up the accept() of the listener thread
+        except OSError:
+            pass
+        info['server'].close()
+
+def host_address():
+    try:
+        out = subprocess.run(['hostname', '-I'], capture_output=True, text=True).stdout.split()
+        if out:
+            return out[0]
+    except OSError:
+        pass
+    return socket.gethostname()
+
+def vnc_console(container):
+    """The graphical console of a VM node, for images that only show their login on the screen."""
+    ok = subprocess.run(['docker', 'exec', container, 'test', '-S', VNC_SOCKET],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if not ok:
+        cprint("\n❌ This VM has no screen socket. Rebuild the qemu-node image (docker build -t qemu-node qemu-node)", Colors.RED)
+        cprint("   and recreate the VM (docker-compose up -d --force-recreate <node>). Save its configuration first.", Colors.RED)
+        return
+    info = VNC_PROXIES.get(container)
+    if info is None:
+        answer = input("👉 Listen on all interfaces, to connect from another computer? [y/N] "
+                       "(N = only this host, use an ssh tunnel): ").strip().lower()
+        bind = '0.0.0.0' if answer in ('y', 'yes') else '127.0.0.1'
+        try:
+            start_vnc_proxy(container, bind)
+        except OSError as e:
+            cprint(f"\n❌ Cannot start the screen relay: {e}", Colors.RED)
+            return
+        info = VNC_PROXIES[container]
+    port, bind = info['port'], info['bind']
+    cprint(f"\n🖥  Screen of {container} (no password, the VM login is the protection):", Colors.GREEN)
+    if bind == '0.0.0.0':
+        print(f"   Open a VNC client on  {host_address()}:{port}   (macOS: Finder, Go, Connect to Server, vnc://{host_address()}:{port})")
+    else:
+        user = os.environ.get('USER') or 'root'
+        print(f"   On your computer run:  ssh -L {port}:127.0.0.1:{port} {user}@{host_address()}")
+        print(f"   then open a VNC client on  127.0.0.1:{port}   (macOS: vnc://127.0.0.1:{port})")
+    print("   The relay stays up while this menu is open. Type x in the container menu to stop it.")
+
+def container_kind(container):
+    """The lab.kind label: 'vm', 'linux' or empty (cEOS)."""
+    return subprocess.run(['docker', 'inspect', '-f', '{{index .Config.Labels "lab.kind"}}', container],
+                          capture_output=True, text=True).stdout.strip()
+
 def container_shell(container):
     """Command to run inside the container: the EOS CLI for cEOS, a shell for plain Linux nodes
     (label lab.kind=linux), the serial console of the VM for Silver Peak nodes (label lab.kind=vm)."""
-    out = subprocess.run(['docker', 'inspect', '-f', '{{index .Config.Labels "lab.kind"}}', container],
-                         capture_output=True, text=True).stdout.strip()
+    out = container_kind(container)
     if out == 'vm':
         return VM_CONSOLE
     return 'sh' if out == 'linux' else 'Cli'
@@ -331,6 +463,8 @@ def connect(container, method, project):
     shell = container_shell(container)
     if shell == VM_CONSOLE:
         cprint("ℹ️  VM serial console. Press Enter to get the login prompt, Ctrl+] to leave.", Colors.YELLOW)
+        cprint("   Nothing appears? Some images show their login only on the screen: use the graphical console "
+               "(lab menu, the container, option 4).", Colors.YELLOW)
     if method == 'tmux':
         subprocess.Popen(['tmux', 'split-window', '-v', f"docker exec -it {container} {shell}"])
         subprocess.Popen(['tmux', 'select-layout', 'tiled'])
