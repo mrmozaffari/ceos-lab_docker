@@ -147,6 +147,20 @@ The binding is stored on the VM disk, so it survives restarts and `--update`, bu
 One NIC (`mgmt0`). For web UI access from your network use `mgmt: macvlan` and set its IP in the VM console.
 Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator UIs as usual.
 
+If the web UI does not come up after the first boot (443 refused, or HTTP 504, and `gms.service` stays
+`activating (start)`), run the repair script inside the Orchestrator VM. It is safe to repeat:
+
+```bash
+scp orchestrator-fix.sh admin@<orchestrator ip>:/tmp/
+ssh admin@<orchestrator ip> 'sudo bash /tmp/orchestrator-fix.sh'
+```
+
+It fixes the nginx PID file mismatch (drop-in for the unit), starts nginx once the Orchestrator has created
+its certificate, restarts `gms` once if it still does not answer, and waits for the ping. On older 9.4.x images
+without nginx it grants Java the right to bind ports 80 and 443 instead. `--check` only reports, `--no-restart`
+never restarts `gms`, `--wait MIN` sets how long it waits (default 30). The first start of a new image can
+take 15 minutes or more, so wait before concluding that something is wrong.
+
 Console: older images answer on the serial console (`start-lab.py`, node, Connect, press Enter). Newer ones (9.6.5
 was seen) show their login only on the screen, so the serial console stays blank. Use the graphical console:
 `start-lab.py`, node, option 4 (Graphical console). It prints the address of a VNC relay on the Docker host (or the
@@ -180,7 +194,8 @@ available, nothing needs to be chosen per image.
 | `exec: "Cli": executable file not found` | old `start-lab.py`, update it. VM nodes use the serial console |
 | Serial console is blank, pressing Enter does nothing | the image shows its login only on the screen. Use option 4 (Graphical console) in the `start-lab.py` node menu. If it says there is no screen socket, rebuild `qemu-node` and recreate the VM (`write memory` first) |
 | ECV cannot reach an Orchestrator on macvlan | see the limit in section 3 |
-| Orchestrator pings but port 443 is refused, `gms.service` stays `activating (start)` for many minutes, `server.log` shows `Failed to bind to 0.0.0.0/0.0.0.0:443 ... Permission denied` and `ORCHESTRATOR CRASHED` | Java runs as user `gms` and lacks the right to bind ports 80 and 443 (`CapEff` is all zeros in `/proc/<pid>/status`). Check `sudo getcap $(readlink -f /home/gms/gms/java/bin/java)`. If it is empty, run `sudo setcap cap_net_bind_service=+ep $(readlink -f /home/gms/gms/java/bin/java)` and `sudo systemctl restart gms`. If the restart hangs, `sudo pkill -9 -f VPAdmin` first. Fallback: `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0` (add it to `/etc/sysctl.d/` to keep it) |
+| Older Orchestrator (9.4.x, no nginx): pings but port 443 is refused, `gms.service` stays `activating (start)` for many minutes, `server.log` shows `Failed to bind to 0.0.0.0/0.0.0.0:443 ... Permission denied` and `ORCHESTRATOR CRASHED` | Java runs as user `gms` and lacks the right to bind ports 80 and 443 (`CapEff` is all zeros in `/proc/<pid>/status`). Check `sudo getcap $(readlink -f /home/gms/gms/java/bin/java)`. If it is empty, run `sudo setcap cap_net_bind_service=+ep $(readlink -f /home/gms/gms/java/bin/java)` and `sudo systemctl restart gms`. If the restart hangs, `sudo pkill -9 -f VPAdmin` first. Fallback: `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0` (add it to `/etc/sysctl.d/` to keep it) |
+| Orchestrator 9.5 or newer: pings but 443 is refused, or the browser gets HTTP 504, `gms.service` stays `activating (start)` for many minutes, no `Permission denied` in `server.log` | nginx is the 80/443 front end and it never started: it failed at boot because `server.crt` did not exist yet, and the stock unit waits for `/run/nginx.pid` while `nginx.conf` writes `/home/gms/tmp/nginxpid.txt`, so systemd kills it after 90 s. The Orchestrator itself then hangs on its own `localhost:443` checks. Run `orchestrator-fix.sh` inside the VM (section 6) |
 
 ## 9. Not covered yet
 
