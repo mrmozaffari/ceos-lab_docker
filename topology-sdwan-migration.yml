@@ -1,0 +1,94 @@
+# SD-WAN migration lab (diagram "CSAA-PDC-Cores V2" plus the Legacy-Core1/2 and CCF connections).
+#
+# Management: every VM mgmt0 is on the management macvlan (a-135, 10.240.136.0/25). You set the IPs inside the VMs.
+# Internet:   Internet-sw Ethernet7 goes to a Docker bridge that NATs to the outside (nat: true).
+#
+# MIGRATION OVERLAPS (intentional): the ports of SDWAN-CDC1/CDC2/RO1/RO2, PROD-FW and AWS that face the PDC
+# BorderLeafs are also wired to Legacy-Core1/2. The generator reports them as an interface conflict and asks
+# before it builds them. Each one becomes one shared segment (BorderLeaf port, Legacy-Core port and the device
+# port on the same docker bridge). Shut down the switch side you are not using inside the switches.
+#
+# Assumptions to check: Internet-sw, WC-sw, Legacy-Core1/2 and CCF are cEOS; the hosts, PROD-FW and AWS are Linux
+# nodes (pvlan-sw image); the NAT port on Internet-sw is Ethernet7; an ECV "lan side" port is lan0 and its
+# "wan side" port is wan0 (RO1/RO2 eth1 = lan0, eth2 = wan0).
+
+image_dir: /home/silverpeak
+vm_mgmt: macvlan
+
+linux_nodes: [CDC-Host1, CDC-Host2, WC-Host1, PDC-Host3, PDC-Host4, PROD-FW, AWS]
+
+vm_nodes:
+  SDWAN-ORCH: Orchestrator-9.5.10.40076.qcow2
+  SDWAN-PDC1: ECV-9.5.9.2_104259.qcow2
+  SDWAN-PDC2: ECV-9.5.9.2_104259.qcow2
+  SDWAN-WC:   ECV-9.5.9.2_104259.qcow2
+  SDWAN-CDC1: ECV-9.5.9.2_104259.qcow2
+  SDWAN-CDC2: ECV-9.5.9.2_104259.qcow2
+  SDWAN-RO1:  ECV-9.5.9.2_104259.qcow2
+  SDWAN-RO2:  ECV-9.5.9.2_104259.qcow2
+
+connections:
+  # CDC site
+  - { device1: CDC-Host1,  intf1: eth1,       device2: CDC-Core1,  intf2: Ethernet2 }
+  - { device1: CDC-Host2,  intf1: eth1,       device2: CDC-Core2,  intf2: Ethernet2 }
+  - { device1: CDC-Core1,  intf1: Ethernet10, device2: CDC-Core2,  intf2: Ethernet10 }
+  - { device1: CDC-Core1,  intf1: Ethernet1,  device2: SDWAN-PDC1, intf2: lan0 }
+  - { device1: CDC-Core2,  intf1: Ethernet1,  device2: SDWAN-PDC2, intf2: lan0 }
+
+  # WAN side, all to the internet switch
+  - { device1: SDWAN-PDC1, intf1: wan0, device2: Internet-sw, intf2: Ethernet3 }
+  - { device1: SDWAN-PDC2, intf1: wan0, device2: Internet-sw, intf2: Ethernet4 }
+  - { device1: SDWAN-WC,   intf1: wan0, device2: Internet-sw, intf2: Ethernet2 }
+  - { device1: SDWAN-CDC1, intf1: wan0, device2: Internet-sw, intf2: Ethernet1 }
+  - { device1: SDWAN-CDC2, intf1: wan0, device2: Internet-sw, intf2: Ethernet5 }
+  - { device1: PROD-FW,    intf1: eth1, device2: Internet-sw, intf2: Ethernet6 }
+  - { device1: Internet-sw, intf1: Ethernet7, nat: true }
+
+  # WC site
+  - { device1: SDWAN-WC, intf1: lan0,       device2: WC-sw,    intf2: Ethernet1 }
+  - { device1: WC-sw,    intf1: Ethernet2,  device2: WC-Host1, intf2: eth1 }
+
+  # PDC BorderLeafs to the SD-WAN edges, the firewall and AWS
+  - { device1: SDWAN-CDC1, intf1: lan0, device2: PDC-BorderLeaf1, intf2: Ethernet3 }
+  - { device1: SDWAN-CDC2, intf1: lan0, device2: PDC-BorderLeaf2, intf2: Ethernet3 }
+  - { device1: SDWAN-RO1,  intf1: lan0, device2: PDC-BorderLeaf1, intf2: Ethernet4 }
+  - { device1: SDWAN-RO1,  intf1: wan0, device2: PDC-BorderLeaf1, intf2: Ethernet5 }
+  - { device1: SDWAN-RO2,  intf1: lan0, device2: PDC-BorderLeaf2, intf2: Ethernet4 }
+  - { device1: SDWAN-RO2,  intf1: wan0, device2: PDC-BorderLeaf2, intf2: Ethernet5 }
+  - { device1: PROD-FW,    intf1: eth2, device2: PDC-BorderLeaf1, intf2: Ethernet6 }
+  - { device1: PROD-FW,    intf1: eth3, device2: PDC-BorderLeaf2, intf2: Ethernet6 }
+  - { device1: AWS,        intf1: eth1, device2: PDC-BorderLeaf1, intf2: Ethernet7 }
+  - { device1: AWS,        intf1: eth2, device2: PDC-BorderLeaf2, intf2: Ethernet7 }
+
+  # PDC fabric
+  - { device1: PDC-BorderLeaf1, intf1: Ethernet10, device2: PDC-BorderLeaf2, intf2: Ethernet10 }
+  - { device1: PDC-BorderLeaf1, intf1: Ethernet1,  device2: Spine1, intf2: Ethernet1 }
+  - { device1: PDC-BorderLeaf1, intf1: Ethernet2,  device2: Spine2, intf2: Ethernet1 }
+  - { device1: PDC-BorderLeaf2, intf1: Ethernet1,  device2: Spine1, intf2: Ethernet2 }
+  - { device1: PDC-BorderLeaf2, intf1: Ethernet2,  device2: Spine2, intf2: Ethernet2 }
+  - { device1: Spine1, intf1: Ethernet3,  device2: Leaf3, intf2: Ethernet1 }
+  - { device1: Spine1, intf1: Ethernet4,  device2: Leaf4, intf2: Ethernet1 }
+  - { device1: Spine2, intf1: Ethernet3,  device2: Leaf3, intf2: Ethernet2 }
+  - { device1: Spine2, intf1: Ethernet4,  device2: Leaf4, intf2: Ethernet2 }
+  - { device1: Leaf3,  intf1: Ethernet10, device2: Leaf4, intf2: Ethernet10 }
+  - { device1: Leaf3,  intf1: Ethernet3,  device2: PDC-Host3, intf2: eth1 }
+  - { device1: Leaf4,  intf1: Ethernet3,  device2: PDC-Host4, intf2: eth1 }
+
+  # BorderLeafs to CCF, and CCF to the Legacy cores
+  - { device1: PDC-BorderLeaf1, intf1: Ethernet9, device2: CCF, intf2: Ethernet1 }
+  - { device1: PDC-BorderLeaf2, intf1: Ethernet9, device2: CCF, intf2: Ethernet2 }
+  - { device1: CCF, intf1: Ethernet3, device2: Legacy-Core1, intf2: Ethernet1 }
+  - { device1: CCF, intf1: Ethernet4, device2: Legacy-Core2, intf2: Ethernet1 }
+  - { device1: Legacy-Core1, intf1: Ethernet10, device2: Legacy-Core2, intf2: Ethernet10 }
+
+  # Legacy cores to the SD-WAN edges, the firewall and AWS (the same ports as the BorderLeafs above: migration overlap)
+  - { device1: Legacy-Core1, intf1: Ethernet3, device2: SDWAN-CDC1, intf2: lan0 }
+  - { device1: Legacy-Core1, intf1: Ethernet4, device2: SDWAN-RO1,  intf2: lan0 }
+  - { device1: Legacy-Core1, intf1: Ethernet5, device2: SDWAN-RO1,  intf2: wan0 }
+  - { device1: Legacy-Core2, intf1: Ethernet3, device2: SDWAN-CDC2, intf2: lan0 }
+  - { device1: Legacy-Core2, intf1: Ethernet4, device2: SDWAN-RO2,  intf2: lan0 }
+  - { device1: Legacy-Core2, intf1: Ethernet5, device2: SDWAN-RO2,  intf2: wan0 }
+  - { device1: Legacy-Core1, intf1: Ethernet6, device2: PROD-FW, intf2: eth2 }
+  - { device1: Legacy-Core2, intf1: Ethernet6, device2: PROD-FW, intf2: eth3 }
+  - { device1: Legacy-Core1, intf1: Ethernet7, device2: AWS, intf2: eth1 }
+  - { device1: Legacy-Core2, intf1: Ethernet7, device2: AWS, intf2: eth2 }

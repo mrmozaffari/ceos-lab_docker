@@ -100,6 +100,15 @@ Which addresses the ECV wan0 interfaces use decides how much you have to do:
 Notes: inbound connections from outside are not possible (publish ports if you need that), the NAT link is kept
 by `--update` like any other link, and `mgmt0` stays on the management network.
 
+## 3c. Shared interfaces (migration overlaps)
+
+A device port that is wired to two switches, to mimic a migration, is reported by the generator as an interface
+conflict and needs your answer (`y`) before it goes on. The connections that touch each other become one shared
+segment, a Docker bridge with all of those ports on it (for example `SDWAN-RO1 lan0`, `PDC-BorderLeaf1 Ethernet4` and
+`Legacy-Core1 Ethernet4`). The ECV keeps one `lan0`. Frames from one switch reach the other switch too, so shut down
+the ports of the side you are not using inside the switches. With `--auto` add `--allow-overlap`. The full example
+is `topology-sdwan-migration.yml`.
+
 ## 4. Deploy
 
 ```
@@ -146,6 +155,7 @@ Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator
 | Change links, add nodes | edit the topology, `python3 generate-lab.py topology.yml --update`, run the printed `docker-compose up -d --remove-orphans --force-recreate ...` |
 | Before recreating a VM | `write memory` inside the VM. The guest is asked to power off and Docker waits up to 2 minutes |
 | Factory reset one VM | `docker-compose down`, delete `devices/<node>/data`, `mkdir -p devices/<node>/data`, `docker-compose up -d` |
+| Change the image version of a VM | set `image:` for that node in the topology (versions can differ per node). Then `docker-compose stop <node>`, `rm devices/<node>/data/disk.qcow2` (keep the `data` folder), run the generator and `docker-compose up -d --force-recreate <node>`. The overlay disk is tied to the image it was made from, so keeping it with a different image corrupts the VM. Deleting it resets the node: redo the interface binding commands and the mgmt0 IP, and register it again. There is no in-place upgrade in the script, use the product's own software upgrade for that |
 | New `qemu-node` version | `docker build -t qemu-node qemu-node`, then recreate the VM nodes |
 | QEMU monitor | `docker exec <container> sh -c 'echo "info network" \| socat - unix-connect:/tmp/qemu-monitor.sock'` |
 
@@ -163,9 +173,10 @@ Registration of the ECVs to the Orchestrator is done in the ECV and Orchestrator
 | `Permission denied` running the test script | `chmod +x` or run it with `sh` |
 | `exec: "Cli": executable file not found` | old `start-lab.py`, update it. VM nodes use the serial console |
 | ECV cannot reach an Orchestrator on macvlan | see the limit in section 3 |
+| Orchestrator pings but port 443 is refused, `gms.service` stays `activating (start)` for many minutes, `server.log` shows `Failed to bind to 0.0.0.0/0.0.0.0:443 ... Permission denied` and `ORCHESTRATOR CRASHED` | Java runs as user `gms` and lacks the right to bind ports 80 and 443 (`CapEff` is all zeros in `/proc/<pid>/status`). Check `sudo getcap $(readlink -f /home/gms/gms/java/bin/java)`. If it is empty, run `sudo setcap cap_net_bind_service=+ep $(readlink -f /home/gms/gms/java/bin/java)` and `sudo systemctl restart gms`. If the restart hangs, `sudo pkill -9 -f VPAdmin` first. Fallback: `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0` (add it to `/etc/sysctl.d/` to keep it) |
 
 ## 9. Not covered yet
 
 The first boot file `spcustom.yml` (automatic interface binding and registration) is supported by the container
 (`USER_DATA`) but not generated, because its exact format is not confirmed. The binding commands are typed once.
-Orchestrator sizing and boot behaviour for 9.5.10 are untested. More about the container: `qemu-node/README.md`.
+Orchestrator sizing for 9.5.10 is untested. The first boot can take several minutes before the web UI answers. More about the container: `qemu-node/README.md`.

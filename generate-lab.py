@@ -50,6 +50,9 @@ def parse_args():
                              'add/remove/change only what differs, and print the exact commands to apply it')
     parser.add_argument('--fresh', action='store_true',
                         help='Ignore an existing docker-compose.yml and generate everything from scratch')
+    parser.add_argument('--allow-overlap', action='store_true',
+                        help='Do not ask when a device interface is used by more than one connection (they are '
+                             'joined into one shared segment). Needed together with --auto')
     parser.add_argument('--reset-startup', action='store_true',
                         help='Overwrite existing devices/<dev>/flash/startup-config with the generated default '
                              '(default: keep saved configs)')
@@ -103,14 +106,7 @@ def validate_topology(topo):
                 raise ValueError(f"A 'nat: true' connection only has device1, intf1 and nat: {conn}")
         elif not all(k in conn for k in ('device1', 'intf1', 'device2', 'intf2')):
             raise ValueError(f"Invalid connection entry: {conn}")
-    used = defaultdict(list)
-    for n, conn in enumerate(topo['connections'], 1):
-        for dev, intf in conn_ends(conn):
-            used[(dev, intf)].append(n)
-    dups = [f"{dev} {intf} (connections #{', #'.join(map(str, nums))})"
-            for (dev, intf), nums in used.items() if len(nums) > 1]
-    if dups:
-        raise ValueError("duplicate interface, an interface can only be used by one connection: " + "; ".join(dups))
+    validate_segments(topo['connections'])
     validate_vm_nodes(topo)
     linux = normalize_linux_nodes(topo)
     for name, cfg in linux.items():
@@ -120,6 +116,100 @@ def validate_topology(topo):
         for lbl in cfg.get('isolated', []) or []:
             if lbl not in labels:
                 raise ValueError(f"linux_nodes '{name}': isolated port '{lbl}' is not in its connections")
+
+
+def group_connections(connections):
+    """Connections that use the same device interface are joined into ONE segment (one docker network with
+    more than two endpoints). A connection that shares nothing is a segment of its own, so a topology without
+    overlaps gives exactly one segment per connection, in file order.
+    Returns [{'ends': [(device, interface), ...], 'conns': [connection numbers, 1 based], 'nat': bool}]."""
+    parent = list(range(len(connections)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    owner = {}
+    for i, conn in enumerate(connections):
+        for end in conn_ends(conn):
+            if end in owner:
+                parent[find(i)] = find(owner[end])
+            else:
+                owner[end] = i
+    members = {}
+    for i in range(len(connections)):
+        members.setdefault(find(i), []).append(i)
+    groups = []
+    for idxs in sorted(members.values(), key=lambda g: g[0]):
+        ends = []
+        for i in idxs:
+            for end in conn_ends(connections[i]):
+                if end not in ends:
+                    ends.append(end)
+        groups.append({'ends': ends, 'conns': [i + 1 for i in idxs],
+                       'nat': any(connections[i].get('nat') for i in idxs)})
+    return groups
+
+
+def shared_interfaces(connections):
+    """[(device, interface, [connection numbers])] for every interface used by more than one connection."""
+    used = defaultdict(list)
+    for n, conn in enumerate(connections, 1):
+        for end in conn_ends(conn):
+            used[end].append(n)
+    return [(dev, intf, nums) for (dev, intf), nums in used.items() if len(nums) > 1]
+
+
+def describe_conn(conn):
+    if conn.get('nat'):
+        return f"{conn['device1']} {conn['intf1']} <-> NAT"
+    return f"{conn['device1']} {conn['intf1']} <-> {conn['device2']} {conn['intf2']}"
+
+
+def validate_segments(connections):
+    """Hard errors that a confirmation cannot fix."""
+    for g in group_connections(connections):
+        if len(g['conns']) == 1:
+            continue
+        nums = ', #'.join(map(str, g['conns']))
+        if g['nat']:
+            raise ValueError(f"a 'nat: true' interface cannot be shared with other connections (connections #{nums})")
+        devs = [d for d, _ in g['ends']]
+        twice = sorted({d for d in devs if devs.count(d) > 1})
+        if twice:
+            raise ValueError(f"{', '.join(twice)} would get two interfaces on the same shared segment "
+                             f"(connections #{nums}). Check the interface names")
+
+
+def confirm_shared_interfaces(connections, allow=False, auto=False, dry_run=False):
+    """An interface that is used by more than one connection is usually a typo, but it is also how a migration
+    is built (an ECV port that is wired to the old and the new switch). Tell the user and ask."""
+    shared = shared_interfaces(connections)
+    if not shared:
+        return
+    print("\n⚠️  Interface conflict: these interfaces are used by more than one connection:")
+    for dev, intf, nums in shared:
+        print(f"   {dev} {intf}  (connections {', '.join('#' + str(n) for n in nums)})")
+        for n in nums:
+            print(f"      #{n}  {describe_conn(connections[n - 1])}")
+    print("\n   If you go on, the connections that touch each other become ONE shared segment (a docker bridge with")
+    print("   all of these ports on it, like a hub):")
+    for g in group_connections(connections):
+        if len(g['conns']) > 1:
+            print("      " + "  <->  ".join(f"{d} {i}" for d, i in g['ends']))
+    print("   Every port on a segment sees the frames of the others, so shut down the ports of the side you are not")
+    print("   using (for example the old switch ports) inside the devices.")
+    if allow or dry_run:
+        return
+    if auto:
+        print("❌ Not continuing in --auto mode. Run again with --allow-overlap if this is intentional.")
+        sys.exit(1)
+    answer = input("\n👉 Is this intentional? Continue and build the shared segments? [y/N]: ").strip().lower()
+    if answer not in ('y', 'yes'):
+        print("Stopped. Fix the interface names in the topology file, or answer y if the overlap is intended.")
+        sys.exit(1)
 
 
 def validate_vm_nodes(topo):
@@ -205,7 +295,9 @@ def conn_ends(conn):
 
 
 def link_ends(link):
-    """The ends of a link dict. A NAT link has no device2."""
+    """The ends of a link dict. A shared segment has 'ends' (3 or more), a NAT link has no device2."""
+    if link.get('ends'):
+        return [tuple(e) for e in link['ends']]
     ends = [(link['device1'], link['intf1'])]
     if link.get('device2'):
         ends.append((link['device2'], link['intf2']))
@@ -277,15 +369,18 @@ def load_lab_state(compose_path='docker-compose.yml', devices_dir='devices'):
             links.append({'net_name': net, 'subnet': subnet, 'nat': True,
                           'device1': ends[0][0], 'intf1': ends[0][1], 'device2': None, 'intf2': None})
             continue
-        if len(ends) != 2:
-            raise ValueError(f"{net} has {len(ends)} endpoints, expected 2")
-        links.append({'net_name': net, 'subnet': subnet,
-                      'device1': ends[0][0], 'intf1': ends[0][1],
-                      'device2': ends[1][0], 'intf2': ends[1][1]})
+        if len(ends) < 2:
+            raise ValueError(f"{net} has {len(ends)} endpoints, expected 2 or more")
+        link = {'net_name': net, 'subnet': subnet,
+                'device1': ends[0][0], 'intf1': ends[0][1],
+                'device2': ends[1][0], 'intf2': ends[1][1]}
+        if len(ends) > 2:
+            link['ends'] = ends
+        links.append(link)
     return links, services, mgmt_net
 
 
-def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
+def plan_update(old_links, groups, base_subnet, existing_docker_subnets):
     """Compare the links of the running lab with the topology file.
     1. same two endpoints (device and interface)        -> kept: same network, same subnet
     2. same two devices but another interface label     -> changed: same network, same subnet
@@ -293,22 +388,22 @@ def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
     4. old links nobody claimed                         -> removed
     Returns (links in file order with 'status', removed links)."""
     left = list(old_links)
-    claimed = [None] * len(connections)
-    status = [None] * len(connections)
+    claimed = [None] * len(groups)
+    status = [None] * len(groups)
 
-    for i, conn in enumerate(connections):
-        key = frozenset(conn_ends(conn))
+    for i, grp in enumerate(groups):
+        key = frozenset(grp['ends'])
         for old in left:
             if frozenset(link_ends(old)) == key:
                 claimed[i], status[i] = old, 'kept'
                 left.remove(old)
                 break
-    for i, conn in enumerate(connections):
+    for i, grp in enumerate(groups):
         if claimed[i] is not None:
             continue
-        pair = frozenset((conn['device1'], conn.get('device2')))
+        pair = frozenset(d for d, _ in grp['ends'])
         for old in left:
-            if frozenset((old['device1'], old.get('device2'))) == pair and bool(old.get('nat')) == bool(conn.get('nat')):
+            if frozenset(d for d, _ in link_ends(old)) == pair and bool(old.get('nat')) == bool(grp['nat']):
                 claimed[i], status[i] = old, 'changed'
                 left.remove(old)
                 break
@@ -316,7 +411,7 @@ def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
     used_subnets = {o['subnet'] for o in old_links if o not in left}
     next_n = max([link_number(o['net_name']) for o in old_links] + [0]) + 1
     links = []
-    for i, conn in enumerate(connections):
+    for i, grp in enumerate(groups):
         old = claimed[i]
         if old is None:
             if next_n > 99:
@@ -327,16 +422,28 @@ def plan_update(old_links, connections, base_subnet, existing_docker_subnets):
             next_n += 1
         else:
             link = {'net_name': old['net_name'], 'subnet': old['subnet'], 'status': status[i]}
-        link.update({'device1': conn['device1'], 'intf1': conn['intf1'],
-                     'device2': conn.get('device2'), 'intf2': conn.get('intf2'), 'nat': bool(conn.get('nat'))})
+        link.update(segment_fields(grp))
         links.append(link)
     return links, left
+
+
+def segment_fields(grp):
+    """The link keys that describe one segment (see group_connections)."""
+    ends = grp['ends']
+    fields = {'device1': ends[0][0], 'intf1': ends[0][1],
+              'device2': ends[1][0] if len(ends) > 1 else None,
+              'intf2': ends[1][1] if len(ends) > 1 else None,
+              'nat': bool(grp['nat'])}
+    if len(ends) > 2:
+        fields['ends'] = list(ends)
+    return fields
 
 
 def describe_link(l):
     if not l.get('device2'):
         return f"{l['device1']} {l['intf1']} <-> NAT (docker bridge, internet through the host)"
-    return f"{l['device1']} {l['intf1']} <-> {l['device2']} {l['intf2']}"
+    text = "  <->  ".join(f"{d} {i}" for d, i in link_ends(l))
+    return text + ("   (shared segment)" if len(link_ends(l)) > 2 else "")
 
 
 def print_update_plan(links, removed, old_links, old_services, new_services=None, vm_nodes=None):
@@ -686,7 +793,7 @@ def generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run
             compose['networks'][net_name]['labels'] = {'lab.nat': 'true'}
 
     for device in devices:
-        nets = [mgmt_net] + sorted(link['net_name'] for link in links if device in (link['device1'], link['device2']))
+        nets = [mgmt_net] + sorted(link['net_name'] for link in links if device in [d for d, _ in link_ends(link)])
         paths = volume_paths.get(device, {})
 
         if device in (vm_nodes or {}):
@@ -873,6 +980,8 @@ def main():
 
     base_subnet = ipaddress.ip_network(topo.get('subnet_pool', str(DEFAULT_SUBNET_POOL)))
     connections = topo['connections']
+    confirm_shared_interfaces(connections, allow=args.allow_overlap, auto=args.auto, dry_run=args.dry_run)
+    groups = group_connections(connections)
 
     mgmt_net, _ = ensure_or_select_mgmt_network(args.topology, auto=args.auto, dry_run=args.dry_run, parent=args.parent)
 
@@ -900,22 +1009,18 @@ def main():
             print(f"❌ The management network changed ({old_mgmt} -> {mgmt_net}). Use --fresh.")
             sys.exit(1)
         try:
-            links, removed = plan_update(old_links, connections, base_subnet, existing_docker_subnets)
+            links, removed = plan_update(old_links, groups, base_subnet, existing_docker_subnets)
         except ValueError as e:
             print(f"❌ {e}")
             sys.exit(1)
     else:
         used_subnets = set()
         links = []
-        for idx, link in enumerate(connections, 1):
+        for idx, grp in enumerate(groups, 1):
             subnet = next_subnet(used_subnets, existing_docker_subnets, base_subnet)
-            links.append({
-                'net_name': link_net_name(idx),
-                'device1': link['device1'], 'intf1': link['intf1'],
-                'device2': link.get('device2'), 'intf2': link.get('intf2'),
-                'nat': bool(link.get('nat')),
-                'subnet': subnet
-            })
+            link = {'net_name': link_net_name(idx), 'subnet': subnet}
+            link.update(segment_fields(grp))
+            links.append(link)
 
     devices = {}
     for link in links:

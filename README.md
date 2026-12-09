@@ -238,6 +238,7 @@ connections:
 | `--verbose`     | `False`        | Detailed logging                         |
 | `--update`      | `False`        | Change a lab that is already running, see [Change a running lab](#-change-a-running-lab) |
 | `--fresh`       | `False`        | Ignore an existing `docker-compose.yml` and generate everything again |
+| `--allow-overlap` | `False`      | Do not ask when an interface is used by more than one connection, see [Shared interfaces](#shared-interfaces-migration-labs). Needed with `--auto` |
 | `-h`, `--help`  |                | Show help & exit                         |
 
 ---
@@ -282,6 +283,27 @@ docker-compose up -d
 
 The lab name is the folder name where `docker-compose.yml` resides.  
 You’ll need it for LLDP/MTU fixes.
+
+---
+
+## Shared interfaces (migration labs)
+
+Normally an interface belongs to one connection, so the generator treats a second use of the same interface as a mistake and asks before it goes on:
+
+```
+⚠️  Interface conflict: these interfaces are used by more than one connection:
+   SDWAN-RO1 lan0  (connections #17, #43)
+      #17  SDWAN-RO1 lan0 <-> PDC-BorderLeaf1 Ethernet4
+      #43  Legacy-Core1 Ethernet4 <-> SDWAN-RO1 lan0
+👉 Is this intentional? Continue and build the shared segments? [y/N]:
+```
+
+Answer `y` when the overlap is intended, for example to mimic a migration where one device port is wired to the old and the new switch. The connections that touch each other become one shared segment: one Docker bridge with every port on it, like a hub (`SDWAN-RO1 lan0`, `PDC-BorderLeaf1 Ethernet4` and `Legacy-Core1 Ethernet4` in the example). The device keeps one interface for it. Every port on a segment sees the frames of the others, so shut down the ports of the side you are not using inside the devices.
+
+- `--auto` stops with an error unless you also pass `--allow-overlap`. `--dry-run` shows the conflicts and continues.
+- `--update` reads shared segments back from the running lab, so adding or removing one end of a segment is shown as a normal change.
+- Still an error (no question): a `nat: true` interface that is also used elsewhere, or two interfaces of one device ending up on the same segment.
+- Example: `topology-sdwan-migration.yml`.
 
 ---
 
@@ -337,7 +359,7 @@ Good to know:
 
 - **Devices that are not listed keep running untouched.** The ones that are listed are recreated. cEOS keeps its saved configuration because `devices/<name>/flash` is a bind mount, so run `write memory` first. Linux nodes (`pvlan-sw`) keep their `pvlan` settings (VLANs, tags, VRFs, IPs, subinterfaces, isolation) because they are saved in `devices/<name>/config` and restored at boot. A Linux node that was started before this feature existed gets a one-time save command printed by the generator.
 - **Interface numbers follow the link numbers, not the order of the lines in the file.** A new link always becomes the next `ethN` on its devices, wherever you put the line.
-- **An interface name can only be used once per device.** The generator stops with an error if two connections use the same one.
+- **An interface name should be used once per device.** If two connections use the same interface the generator reports the conflict and asks before it goes on, see [Shared interfaces](#shared-interfaces-migration-labs).
 - The cEOS image of the running lab is reused. You are only asked for an image if the lab has no cEOS node yet.
 - `--update --dry-run` shows the plan and writes nothing.
 
