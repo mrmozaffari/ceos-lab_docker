@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import shutil
+import fnmatch
 from collections import defaultdict
 from mgmt_network import ensure_or_select_mgmt_network
 
@@ -108,6 +109,7 @@ def validate_topology(topo):
             raise ValueError(f"Invalid connection entry: {conn}")
     validate_segments(topo['connections'])
     validate_vm_nodes(topo)
+    normalize_groups(topo)
     linux = normalize_linux_nodes(topo)
     for name, cfg in linux.items():
         labels = [i for c in topo['connections'] for d, i in conn_ends(c) if d == name]
@@ -116,6 +118,72 @@ def validate_topology(topo):
         for lbl in cfg.get('isolated', []) or []:
             if lbl not in labels:
                 raise ValueError(f"linux_nodes '{name}': isolated port '{lbl}' is not in its connections")
+
+
+GROUPS_FILE = 'lab-groups.json'
+
+
+def normalize_groups(topo):
+    """Optional 'groups' section, only used by start-lab.py to order its device menu:
+         groups:
+           PDC fabric: [PDC-Spine1, PDC-Spine2, "PDC-Leaf*"]     (names or patterns with * and ?)
+           SD-WAN:     [SDWAN-*]
+       Returns [(group name, [name or pattern, ...])] in the order written."""
+    raw = topo.get('groups')
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        raise ValueError("'groups' must be a mapping of group name to a list of device names")
+    out = []
+    for name, members in raw.items():
+        if isinstance(members, str):
+            members = [members]
+        if not isinstance(members, list) or not all(isinstance(m, (str, int)) for m in members):
+            raise ValueError(f"groups '{name}': must be a list of device names or patterns")
+        out.append((str(name), [str(m) for m in members]))
+    return out
+
+
+def resolve_groups(groups, devices):
+    """Expand names and patterns against the devices of the lab. A device belongs to the first group that
+    names it. Returns [{'name': ..., 'devices': [...]}] without empty groups, and a list of warnings."""
+    taken = {}
+    warnings = []
+    resolved = []
+    for name, members in groups:
+        found = []
+        for m in members:
+            hits = [d for d in devices if fnmatch.fnmatchcase(d, m)]
+            if not hits:
+                warnings.append(f"groups '{name}': '{m}' matches no device of this lab")
+            for d in hits:
+                if d in taken and taken[d] != name:
+                    if d == m:
+                        warnings.append(f"groups: '{d}' is in '{taken[d]}' and '{name}', it stays in '{taken[d]}'")
+                    continue
+                if d not in found:
+                    found.append(d)
+                    taken[d] = name
+        if found:
+            resolved.append({'name': name, 'devices': found})
+    return resolved, warnings
+
+
+def write_groups_file(groups, devices):
+    """Write lab-groups.json next to docker-compose.yml (start-lab.py reads it). No groups: remove a stale file.
+    The file is not part of the compose project, so containers are never recreated because of it."""
+    resolved, warnings = resolve_groups(groups, list(devices))
+    for w in warnings:
+        print(f"⚠️  {w}")
+    if not resolved:
+        if os.path.exists(GROUPS_FILE):
+            os.remove(GROUPS_FILE)
+            print(f"ℹ️  No groups in the topology: removed old {GROUPS_FILE}")
+        return
+    with open(GROUPS_FILE, 'w') as f:
+        json.dump({'groups': resolved}, f, indent=2)
+        f.write('\n')
+    print(f"🗂  Device groups for the start-lab.py menu: {', '.join(g['name'] for g in resolved)} ({GROUPS_FILE})")
 
 
 def group_connections(connections):
@@ -1080,6 +1148,7 @@ def main():
                      vm_nodes=vm_nodes, image_dir=image_dir)
 
     print("\n✅ docker-compose.yml generated successfully. 🎉\n")
+    write_groups_file(normalize_groups(topo), devices)
     print_nat_help(links)
     new_vms = [n for n in vm_nodes if n not in (old_services or {})]
     if new_vms:

@@ -263,6 +263,7 @@ connections:
 | `docker-compose.yml`              | Docker Compose file                    |
 | `devices/<device>/ceos-config`    | Device config with MAC & serial        |
 | `devices/<device>/EosIntfMapping.json` | Interface mappings                |
+| `lab-groups.json`                 | Device groups for the `start-lab.py` menu (only when the topology has `groups`) |
 
 ---
 
@@ -304,6 +305,37 @@ Answer `y` when the overlap is intended, for example to mimic a migration where 
 - `--update` reads shared segments back from the running lab, so adding or removing one end of a segment is shown as a normal change.
 - Still an error (no question): a `nat: true` interface that is also used elsewhere, or two interfaces of one device ending up on the same segment.
 - Example: `topology-sdwan-migration.yml`.
+
+---
+
+## Device menu: sort order and groups
+
+The numbered device lists of `start-lab.py` (Connect and the control panel) keep the order Docker prints, which
+suits spine and leaf labs. For other labs you can change the view while the menu is open:
+
+| Key | What it does |
+|-----|--------------|
+| `s` | Next sort order: lab order, name (natural, so `Host3` comes before `Host10`), type (cEOS, Linux, VM), site (the part of the name before the first `-` or `_`), status (running first), and topology groups when the topology has them |
+| `g` | Pick one section of the current view and connect to (or restart) all its devices |
+| `/text` | Show only devices whose name contains the text, `/` alone clears it |
+| `a` | All devices, or all shown devices while a filter is set |
+
+Numbers are given again in every view, so read the number from the screen.
+
+To choose your own sections, add `groups` to the topology file. Names and patterns (`*`, `?`) are allowed, a device
+goes to the first group that lists it, and devices in no group are shown under "Other". The groups open as the
+default view:
+
+```yaml
+groups:
+  SD-WAN:      [SDWAN-ORCH, "SDWAN-*"]
+  PDC fabric:  [Spine1, Spine2, "PDC-*"]
+  Legacy:      [CCF, "Legacy-*"]
+```
+
+`generate-lab.py` writes them to `lab-groups.json` next to `docker-compose.yml`. The file is not part of the
+compose project, so changing groups never recreates a container: regenerate and reopen the menu. A topology
+without `groups` removes the file and the menu behaves as before. Example: `topology-sdwan-migration.yml`.
 
 ---
 

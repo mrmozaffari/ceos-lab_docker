@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
-import os, subprocess, sys, signal, threading, time, re, shutil, socket
+import os, subprocess, sys, signal, threading, time, re, shutil, socket, json
 from shutil import which
 
 # === COLORS ===
@@ -190,30 +190,160 @@ def lab_status():
         status = "🟢 running" if container_is_running(c) else "🔴 stopped"
         print(f"  {c} — {status}")
 
+# === DEVICE LIST: sorting, grouping and filtering for the menus ===
+# The default order is the one docker prints, as before (it suits spine and leaf labs). Press s in a menu to
+# sort by name, type, site (the part of the name before the first - or _) or status. When the topology has a
+# 'groups' section, generate-lab.py writes lab-groups.json and that grouping becomes the default.
+GROUPS_FILE = 'lab-groups.json'
+SORT_LABELS = {
+    'default': 'lab order',
+    'name': 'name',
+    'type': 'type (cEOS, Linux, VM)',
+    'site': 'site (name prefix)',
+    'status': 'status',
+    'group': 'topology groups',
+}
+
+def natural_key(text):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r'(\d+)', text)]
+
+def site_of(name):
+    m = re.match(r'^([^-_]+)[-_]', name)
+    return m.group(1) if m else name
+
+def device_name_from_container(container, project):
+    """Fallback when the compose service label is missing: lab1-silverpeak-SDWAN-ORCH-1 -> SDWAN-ORCH."""
+    name = re.sub(rf'^{re.escape(project)}[-_]', '', container)
+    return re.sub(r'[-_]\d+$', '', name)
+
+def lab_devices(project):
+    """One docker call for the whole list: [{'container', 'name', 'kind', 'running'}] in docker order.
+    kind is the lab.kind label: 'vm', 'linux' or '' (cEOS)."""
+    fmt = '{{.Names}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "lab.kind"}}\t{{.State}}'
+    out = subprocess.run(['docker', 'ps', '-a', '--filter', f'name={project}', '--format', fmt],
+                         capture_output=True, text=True).stdout
+    devices = []
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 4 or not parts[0]:
+            continue
+        running = parts[3] == 'running' if parts[3] else container_is_running(parts[0])
+        devices.append({'container': parts[0], 'kind': parts[2], 'running': running,
+                        'name': parts[1] or device_name_from_container(parts[0], project)})
+    return devices
+
+def load_groups():
+    """[(group name, [device names])] from lab-groups.json, or [] when the topology has no groups."""
+    try:
+        with open(GROUPS_FILE) as f:
+            data = json.load(f)
+        return [(g['name'], list(g['devices'])) for g in data.get('groups', [])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+def build_view(devices, mode, groups, flt=''):
+    """[(section title or None, [devices])]. Sections without devices are left out."""
+    if flt:
+        devices = [d for d in devices if flt in d['name'].lower() or flt in d['container'].lower()]
+    by_name = lambda items: sorted(items, key=lambda d: natural_key(d['name']))
+    if mode == 'name':
+        return [(None, by_name(devices))]
+    if mode == 'type':
+        kinds = [('', 'cEOS switches'), ('linux', 'Linux hosts'), ('vm', 'VM nodes')]
+        known = {k for k, _ in kinds}
+        sections = [(t, by_name([d for d in devices if d['kind'] == k])) for k, t in kinds]
+        sections.append(('Other', by_name([d for d in devices if d['kind'] not in known])))
+    elif mode == 'status':
+        sections = [('Running', by_name([d for d in devices if d['running']])),
+                    ('Stopped', by_name([d for d in devices if not d['running']]))]
+    elif mode == 'site':
+        count = {}
+        for d in devices:
+            count[site_of(d['name'])] = count.get(site_of(d['name']), 0) + 1
+        keys = sorted((k for k, n in count.items() if n > 1), key=natural_key)
+        sections = [(k, by_name([d for d in devices if site_of(d['name']) == k])) for k in keys]
+        sections.append(('Other', by_name([d for d in devices if count[site_of(d['name'])] == 1])))
+    elif mode == 'group':
+        index = {d['name']: d for d in devices}
+        listed = {m for _, members in groups for m in members}
+        sections = [(g, [index[m] for m in members if m in index]) for g, members in groups]
+        sections.append(('Other', [d for d in devices if d['name'] not in listed]))
+    else:
+        return [(None, devices)]
+    return [(f"{title} ({len(items)})", items) for title, items in sections if items]
+
+def device_menu(project, title, all_text, on_device, on_many, on_back=None, back_text="Back"):
+    """Numbered device list with sort (s), whole section (g), filter (/text) and an 'all' action.
+    on_device(container) runs for one number, on_many([containers]) for 'a' and 'g'."""
+    groups = load_groups()
+    modes = ['default', 'name', 'type', 'site', 'status'] + (['group'] if groups else [])
+    mode = 'group' if groups else 'default'
+    flt = ''
+    while True:
+        devices = lab_devices(project)
+        if not devices:
+            print("❌ No containers found.")
+            return
+        sections = build_view(devices, mode, groups, flt)
+        shown = [d for _, items in sections for d in items]
+        has_sections = any(h for h, _ in sections)
+        print(f"\n{title}")
+        n = 0
+        for header, items in sections:
+            if header:
+                cprint(f"\n  > {header}", Colors.CYAN)
+            for d in items:
+                n += 1
+                status = "🟢 (running)" if d['running'] else "🔴 (stopped)"
+                print(f"  {n}. {d['container']} {status}")
+        if not shown:
+            cprint(f"  (nothing matches the filter '{flt}')", Colors.YELLOW)
+        print(f"\n  Sort: {SORT_LABELS[mode]}" + (f"    Filter: {flt}" if flt else ""))
+        print("  s. Change the sort order")
+        if has_sections:
+            print("  g. Pick a whole section")
+        print("  /text. Filter by name ('/' alone clears the filter)")
+        print(f"  a. {all_text}" + (f" ({len(shown)} shown)" if flt else ""))
+        print(f"  q. {back_text}")
+        raw = input("👉 Enter number, 'a', 's', 'g', '/text' or 'q': ").strip()
+        choice = raw.lower()
+        if choice == 'q':
+            if on_back:
+                on_back()
+            return
+        elif choice == 'a':
+            if shown:
+                on_many([d['container'] for d in shown])
+        elif choice == 's':
+            mode = modes[(modes.index(mode) + 1) % len(modes)]
+        elif choice == 'g' and has_sections:
+            named = [(h, items) for h, items in sections if h]
+            print("\n📂 Sections:")
+            for idx, (h, _) in enumerate(named, 1):
+                print(f"  {idx}. {h}")
+            pick = input("👉 Section number (Enter to cancel): ").strip()
+            if pick.isdigit() and 1 <= int(pick) <= len(named):
+                on_many([d['container'] for d in named[int(pick) - 1][1]])
+        elif raw.startswith('/'):
+            flt = raw[1:].strip().lower()
+        elif choice.isdigit() and 1 <= int(choice) <= len(shown):
+            on_device(shown[int(choice) - 1]['container'])
+        else:
+            cprint("\n⚠️ Invalid choice", Colors.YELLOW)
+
 # === CONTROL PANEL ===
 def lab_control_panel():
     project = get_project_name()
-    containers = list_containers(project)
-    if not containers:
+    if not list_containers(project):
         cprint_centered("ℹ️ No containers to control", Colors.YELLOW, fill='-')
         return
-    while True:
-        print("\n📋 Containers:")
-        for idx, c in enumerate(containers, 1):
-            status = "🟢 (running)" if container_is_running(c) else "🔴 (stopped)"
-            print(f"  {idx}. {c} {status}")
-        print("  a. 🔄 Restart ALL")
-        print("  q. 🔙 Back")
-        choice = input("👉 Enter number, 'a' or 'q': ").strip().lower()
-        if choice == 'q':
-            return
-        elif choice == 'a':
-            for c in containers:
-                restart_container(c)
-        elif choice.isdigit() and 1 <= int(choice) <= len(containers):
-            container_action(containers[int(choice)-1])
-        else:
-            cprint("\n⚠️ Invalid choice", Colors.YELLOW)
+
+    def restart_many(containers):
+        for c in containers:
+            restart_container(c)
+
+    device_menu(project, "📋 Containers:", "🔄 Restart ALL", container_action, restart_many,
+                back_text="🔙 Back")
 
 # === CONNECT ===
 def connect_to_lab(method=None):
@@ -259,34 +389,23 @@ def start_tmux_session(project):
         ]).wait()
 
 def container_menu(method, project):
-    while True:
-        containers = list_containers(project)
-        if not containers:
-            print("❌ No containers found.")
-            return
-        print("\n📋 Available containers:")
-        for idx, c in enumerate(containers, 1):
-            status = "🟢 (running)" if container_is_running(c) else "🔴 (stopped)"
-            print(f"  {idx}. {c} {status}")
-        print("  a. Connect to ALL")
-        print("  q. Back & close tmux (if any)")
-        choice = input("👉 Enter number, 'a' or 'q': ").strip().lower()
-        if choice == 'q':
-            if method == 'tmux' and 'TMUX' in os.environ:
-                cprint("\n🛑 Closing tmux session…", Colors.YELLOW)
-                subprocess.run(['tmux', 'kill-session', '-t', project])
-            return
-        elif choice == 'a':
-            for c in containers:
-                if method == 'tmux' and tmux_panes_running_for_container(c):
-                    cprint(f"🔷 Already connected to {c} — skipping.", Colors.YELLOW)
-                    continue
-                connect(c, method, project)
+    def connect_many(containers):
+        for c in containers:
+            if not container_is_running(c):
+                cprint(f"⚠️ {c} is stopped - skipped.", Colors.YELLOW)
+                continue
+            if method == 'tmux' and tmux_panes_running_for_container(c):
+                cprint(f"🔷 Already connected to {c} - skipping.", Colors.YELLOW)
+                continue
+            connect(c, method, project)
 
-        elif choice.isdigit() and 1 <= int(choice) <= len(containers):
-            container_action(containers[int(choice)-1])
-        else:
-            cprint("\n⚠️ Invalid choice", Colors.YELLOW)
+    def close_tmux():
+        if method == 'tmux' and 'TMUX' in os.environ:
+            cprint("\n🛑 Closing tmux session…", Colors.YELLOW)
+            subprocess.run(['tmux', 'kill-session', '-t', project])
+
+    device_menu(project, "📋 Available containers:", "Connect to ALL", container_action, connect_many,
+                on_back=close_tmux, back_text="Back & close tmux (if any)")
 
 def container_action(container):
     is_vm = container_kind(container) == 'vm'

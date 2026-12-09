@@ -27,6 +27,17 @@ vm_nodes:
   SDWAN-RO1:  ECV-9.5.9.2_104259.qcow2
   SDWAN-RO2:  ECV-9.5.9.2_104259.qcow2
 
+# Optional: order and sections of the start-lab.py device menu (names or patterns with * and ?). A device goes to
+# the first group that lists it; devices in no group are shown under "Other". Press s in the menu to switch to
+# another sort order, g to pick a whole group, /text to filter.
+groups:
+  SD-WAN:             [SDWAN-ORCH, "SDWAN-*"]
+  PDC fabric:         [Spine1, Spine2, Leaf3, Leaf4, "PDC-*"]
+  CDC site:           ["CDC-*"]
+  WC site:            ["WC-*"]
+  Legacy:             [CCF, "Legacy-*"]
+  Internet and apps:  [Internet-sw, PROD-FW, AWS]
+
 connections:
   # CDC site
   - { device1: CDC-Host1,  intf1: eth1,       device2: CDC-Core1,  intf2: Ethernet2 }
