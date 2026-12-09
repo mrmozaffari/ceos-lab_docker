@@ -115,6 +115,23 @@ def start_lab_containers():
         run_with_spinner(['docker', 'start', c], f"🚀 Starting {c}…")
     cprint("✅ All stopped containers started.", Colors.GREEN)
 
+def stop_containers_parallel(containers):
+    """Stop all containers at the same time. The wait is then the slowest container (a VM node waits for its
+    guest to power off, up to 2 minutes) instead of the sum of all of them."""
+    def stop_one(c):
+        subprocess.run(['docker', 'stop', c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    msg = f"🛑 Stopping {len(containers)} containers (VM nodes can take up to 2 minutes)…"
+    stop_event = threading.Event()
+    spin = threading.Thread(target=spinner, args=(msg, stop_event))
+    spin.start()
+    workers = [threading.Thread(target=stop_one, args=(c,)) for c in containers]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    stop_event.set()
+    spin.join()
+
 def stop_lab_containers():
     project = get_project_name()
     running = [c for c in list_containers(project) if container_is_running(c)]
@@ -122,8 +139,7 @@ def stop_lab_containers():
         cprint_centered("🛑 Lab is already stopped", Colors.YELLOW, fill='-')
         print("👉 You can start the lab from the main menu if you want to bring it up.\n")
         return
-    for c in running:
-        run_with_spinner(['docker', 'stop', c], f"🛑 Stopping {c}…")
+    stop_containers_parallel(running)
     cprint("✅ All lab containers stopped (but not removed).", Colors.GREEN)
 
 
