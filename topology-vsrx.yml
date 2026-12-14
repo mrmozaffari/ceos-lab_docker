@@ -1,0 +1,18 @@
+management_network: a-135
+subnet_pool: 172.16.0.0/16
+
+# Build once: docker build -t qemu-node qemu-node
+image_dir: /home/vsrx
+vm_nodes:
+  SRX1:
+    image: junos-vsrx3-x86-64-25.2RZ-S2.2.qcow2   # use the exact file name you have
+    # mgmt: macvlan                # default is nat; macvlan puts fxp0 on a-135
+    # mgmt_ip: <free a-135 address>
+    # password: <lab password>
+  SRX2: junos-vsrx3-x86-64-25.2RZ-S2.2.qcow2
+
+connections:
+  - { device1: SRX1, intf1: ge-0/0/0, device2: LEAF1, intf2: Ethernet1 }
+  - { device1: SRX1, intf1: ge-0/0/1, device2: LEAF1, intf2: Ethernet2 }
+  - { device1: SRX2, intf1: ge-0/0/0, device2: LEAF1, intf2: Ethernet3 }
+  - { device1: SRX1, intf1: ge-0/0/2, device2: SRX2,  intf2: ge-0/0/2 }
