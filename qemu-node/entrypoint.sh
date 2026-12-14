@@ -17,7 +17,9 @@
 #                (default "tcp::443-:443 tcp::22-:22")
 #   NIC_MODEL    virtio-net-pci (default), e1000, vmxnet3
 #   DISK_BUS     virtio (default), ide, sata
-#   USER_DATA    optional file that is put on a cdrom ISO as spcustom.yml (first boot file)
+#   USER_DATA    optional file that is put on a cdrom ISO (first boot file)
+#   SEED_NAME    file name inside that ISO (default spcustom.yml, vSRX uses juniper.conf)
+#   SEED_ONCE    1 = attach the ISO only when the overlay disk is new, so a saved config is not replaced
 #   EXTRA_ARGS   extra qemu arguments
 #   VNC          0 turns the VNC screen off (default: on, a unix socket /tmp/vnc.sock inside the container)
 # State lives in /data: the overlay disk (the base image is never changed).
@@ -46,6 +48,8 @@ fi
 
 # 1. Overlay disk
 OVERLAY="$DATA/disk.qcow2"
+NEW_DISK=0
+[ -f "$OVERLAY" ] || NEW_DISK=1
 if [ ! -f "$OVERLAY" ]; then
   log "creating overlay disk on top of $BASE_IMAGE"
   qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMAGE" "$OVERLAY" >/dev/null
@@ -56,11 +60,11 @@ fi
 
 # 2. Optional first boot ISO (the ECV reads /mnt/cdrom/spcustom.yml on its first boot)
 SEED_ARGS=""
-if [ -n "$USER_DATA" ]; then
+if [ -n "$USER_DATA" ] && { [ "${SEED_ONCE:-0}" != "1" ] || [ "$NEW_DISK" = "1" ]; }; then
   [ -f "$USER_DATA" ] || { log "ERROR: USER_DATA $USER_DATA not found"; exit 1; }
   SEEDDIR=$(mktemp -d)
-  cp "$USER_DATA" "$SEEDDIR/spcustom.yml"
-  genisoimage -quiet -R -o "$DATA/seed.iso" "$SEEDDIR/spcustom.yml"
+  cp "$USER_DATA" "$SEEDDIR/${SEED_NAME:-spcustom.yml}"
+  genisoimage -quiet -l -R -o "$DATA/seed.iso" "$SEEDDIR/${SEED_NAME:-spcustom.yml}"
   SEED_ARGS="-drive file=$DATA/seed.iso,if=ide,media=cdrom,format=raw"
   log "first boot ISO built from $USER_DATA"
 fi

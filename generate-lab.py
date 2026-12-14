@@ -301,15 +301,17 @@ def validate_vm_nodes(topo):
         labels = [i for c in topo['connections'] for d, i in conn_ends(c) if d == name]
         kind = VM_KINDS[cfg['kind']]
         for lbl in labels:
-            if lbl == 'mgmt0':
-                raise ValueError(f"vm_nodes '{name}': mgmt0 is connected to the management network automatically, remove it from the connections")
+            if lbl in ('mgmt0', 'fxp0'):
+                raise ValueError(f"vm_nodes '{name}': {lbl} is connected to the management network automatically, remove it from the connections")
             if not kind['data_ports']:
                 raise ValueError(f"vm_nodes '{name}': an {cfg['kind']} only uses mgmt0, remove its connection ({lbl})")
-            slot = vm_slot(lbl)
+            slot = vm_slot(lbl, cfg['kind'])
             if slot is None:
-                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is not valid, use wan0, lan0, wan1, lan1 ...")
-            if slot > VM_MAX_SLOT:
-                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is above the supported maximum (slot {slot} > {VM_MAX_SLOT})")
+                names = 'ge-0/0/0, ge-0/0/1 ...' if cfg['kind'] == 'vsrx' else 'wan0, lan0, wan1, lan1 ...'
+                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is not valid, use {names}")
+            top = VSRX_MAX_SLOT if cfg['kind'] == 'vsrx' else VM_MAX_SLOT
+            if slot > top:
+                raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is above the supported maximum (slot {slot} > {top})")
     return vm
 
 
@@ -605,7 +607,12 @@ VM_MGMT_MODES = ('nat', 'macvlan')
 VM_KINDS = {
     'ecv':          {'vcpu': 4, 'ram': 8192,  'data_ports': True},
     'orchestrator': {'vcpu': 4, 'ram': 16384, 'data_ports': False},
+    'vsrx':         {'vcpu': 2, 'ram': 4096,  'data_ports': True},
 }
+# vSRX3: VM NIC 0 is fxp0, NIC 1 is ge-0/0/0, NIC 2 is ge-0/0/1 ...
+VSRX_MAX_SLOT = 9
+VSRX_DEFAULT_PASSWORD = 'admin@123'   # lab only, change with 'password:' on the node
+VSRX_HOSTFWD = 'tcp::443-:443 tcp::22-:22 tcp::830-:830'
 
 
 def docker_network_subnets(name):
@@ -658,9 +665,10 @@ def normalize_vm_nodes(topo):
         kind = cfg.get('kind')
         if not kind:
             low = str(cfg['image']).lower()
-            kind = 'orchestrator' if 'orchestrator' in low else ('ecv' if ('ecv' in low or 'ec-v' in low) else None)
+            kind = ('vsrx' if 'vsrx' in low else 'orchestrator' if 'orchestrator' in low
+                    else 'ecv' if ('ecv' in low or 'ec-v' in low) else None)
             if not kind:
-                raise ValueError(f"vm_nodes '{name}': cannot tell the kind from the file name, add 'kind: ecv' or 'kind: orchestrator'")
+                raise ValueError(f"vm_nodes '{name}': cannot tell the kind from the file name, add 'kind: ecv', 'kind: orchestrator' or 'kind: vsrx'")
         if kind not in VM_KINDS:
             raise ValueError(f"vm_nodes '{name}': kind '{kind}' is not one of {', '.join(VM_KINDS)}")
         cfg['kind'] = kind
@@ -672,8 +680,11 @@ def normalize_vm_nodes(topo):
     return nodes
 
 
-def vm_slot(label):
-    """VM NIC slot of an interface label, or None when the label is not valid. mgmt0 is slot 0."""
+def vm_slot(label, kind='ecv'):
+    """VM NIC slot of an interface label, or None when the label is not valid. mgmt0 / fxp0 is slot 0."""
+    if kind == 'vsrx':
+        m = re.fullmatch(r'ge-0/0/(\d+)', str(label))
+        return int(m.group(1)) + 1 if m else None
     m = re.fullmatch(r'(wan|lan)(\d+)', str(label))
     if not m:
         return None
@@ -681,7 +692,9 @@ def vm_slot(label):
     return 2 * n + (1 if m.group(1) == 'wan' else 2)
 
 
-def vm_label(slot):
+def vm_label(slot, kind='ecv'):
+    if kind == 'vsrx':
+        return 'fxp0' if slot == 0 else f'ge-0/0/{slot - 1}'
     if slot == 0:
         return 'mgmt0'
     return f"{'wan' if slot % 2 == 1 else 'lan'}{(slot - 1) // 2}"
@@ -692,23 +705,24 @@ def vm_image_path(cfg, image_dir):
     return img if os.path.isabs(img) else os.path.join(image_dir, img)
 
 
-def vm_slots(ports):
+def vm_slots(ports, kind='ecv'):
     """Sorted VM NIC slots used by a node's data links (slot 0 = mgmt0 is always there)."""
-    return sorted(vm_slot(p) for p in (ports or []))
+    return sorted(vm_slot(p, kind) for p in (ports or []))
 
 
 def vm_env(device, cfg, ports=None):
     ports = list(ports or [])
     kind = VM_KINDS[cfg['kind']]
     nat = cfg.get('mgmt') == 'nat'
-    slots = ['0=user' if nat else '0=eth0'] + [f"{vm_slot(p)}=eth{i+1}" for i, p in enumerate(ports)]
-    top = max([vm_slot(p) for p in ports] + [2 if kind['data_ports'] else 0])
+    vk = cfg['kind']
+    slots = ['0=user' if nat else '0=eth0'] + [f"{vm_slot(p, vk)}=eth{i+1}" for i, p in enumerate(ports)]
+    top = max([vm_slot(p, vk) for p in ports] + [2 if kind['data_ports'] else 0])
     env = {
         # label=ethN of the container: same format as PORT_MAP of the Linux nodes (read back by --update)
         'PORT_MAP': ' '.join(f"{p}=eth{i+1}" for i, p in enumerate(ports)),
         'NIC_SLOTS': ' '.join(slots),
         'VM_KIND': cfg['kind'],
-        'VCPU': str(cfg.get('vcpu') or max(kind['vcpu'], top + 2)),
+        'VCPU': str(cfg.get('vcpu') or (kind['vcpu'] if vk == 'vsrx' else max(kind['vcpu'], top + 2))),
         'RAM': str(cfg.get('ram') or kind['ram']),
         'MACHINE': str(cfg.get('machine', 'pc')),
     }
@@ -716,10 +730,70 @@ def vm_env(device, cfg, ports=None):
         env['SLIRP_NET'] = f"10.0.{cfg.get('_index', 1) + 9}.0/24"
         if cfg.get('hostfwd'):
             env['HOSTFWD'] = ' '.join(str(x) for x in cfg['hostfwd'])
+        elif vk == 'vsrx':
+            env['HOSTFWD'] = VSRX_HOSTFWD
+    if vk == 'vsrx':
+        # config drive: juniper.conf on a CD-ROM, attached on the first boot only
+        env.update({'USER_DATA': '/seed/juniper.conf', 'SEED_NAME': 'juniper.conf', 'SEED_ONCE': '1'})
     for key, var in (('disk_gb', 'DISK_GB'), ('nic_model', 'NIC_MODEL'), ('disk_bus', 'DISK_BUS')):
         if cfg.get(key) is not None:
             env[var] = str(cfg[key])
     return env
+
+
+def password_hash(password):
+    """SHA-512 crypt hash, the form Junos wants in encrypted-password."""
+    return subprocess.run(['openssl', 'passwd', '-6', '-stdin'], input=password, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def seed_vsrx_config(name, cfg, mgmt_net, reset=False):
+    """devices/<node>/juniper.conf: the first boot configuration. An existing file is kept."""
+    target = os.path.join('devices', name, 'juniper.conf')
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.isfile(target) and not reset:
+        print(f"  {name}: keeping existing juniper.conf")
+        return
+    address, gateway = 'dhcp;', None
+    if cfg['mgmt'] == 'nat':
+        base = f"10.0.{cfg.get('_index', 1) + 9}"
+        address, gateway = f"address {base}.15/24;", f"{base}.2"
+    elif cfg.get('mgmt_ip'):
+        ip = ipaddress.ip_address(str(cfg['mgmt_ip']))
+        net = next((n for n in (docker_network_subnets(mgmt_net) or []) if ip in n), None)
+        if net:
+            address = f"address {ip}/{net.prefixlen};"
+            info = json.loads(subprocess.check_output(['docker', 'network', 'inspect', mgmt_net]).decode())[0]
+            gateway = cfg.get('gateway') or next(
+                (c.get('Gateway') for c in info['IPAM']['Config'] if c.get('Gateway')), None)
+    pw = password_hash(str(cfg.get('password', VSRX_DEFAULT_PASSWORD)))
+    lines = [
+        'system {',
+        f'    host-name {name.replace("_", "-")};',
+        f'    root-authentication {{ encrypted-password "{pw}"; }}',
+        '    login {',
+        '        user admin {',
+        '            class super-user;',
+        f'            authentication {{ encrypted-password "{pw}"; }}',
+        '        }',
+        '    }',
+        '    services { ssh; netconf { ssh; } }',
+        '    management-instance;',
+        '}',
+        'interfaces {',
+        f'    fxp0 {{ unit 0 {{ family inet {{ {address} }} }} }}',
+        '}',
+    ]
+    if gateway:
+        lines += ['routing-instances {',
+                  f'    mgmt_junos {{ routing-options {{ static {{ route 0.0.0.0/0 next-hop {gateway}; }} }} }}',
+                  '}']
+    text = '\n'.join(lines) + '\n'
+    if cfg.get('startup_config'):
+        with open(cfg['startup_config']) as f:
+            text += f.read()
+    with open(target, 'w') as f:
+        f.write(text)
 
 
 def vm_first_boot_help(vm_nodes, ports, names, project):
@@ -731,6 +805,15 @@ def vm_first_boot_help(vm_nodes, ports, names, project):
              f"--filter label=com.docker.compose.service={name})")
         print(f"🖥  {name} ({cfg['kind']}) first start:")
         print(f"   console: docker exec -it {c} socat -,raw,echo=0,escape=0x1d tcp:127.0.0.1:5000   (Ctrl+] to leave)")
+        if cfg['kind'] == 'vsrx':
+            print(f"   Boot takes several minutes. Log in as admin / {cfg.get('password', VSRX_DEFAULT_PASSWORD)}")
+            print(f"   First boot config: devices/{name}/juniper.conf (no security zones, add your own)")
+            if cfg['mgmt'] == 'nat':
+                print("   fxp0 is NATed by QEMU; SSH, HTTPS and NETCONF answer on the container IP.")
+            for p in (ports or {}).get(name, []):
+                print(f"      {p} = VM NIC {vm_slot(p, 'vsrx')}")
+            print()
+            continue
         if cfg['mgmt'] == 'nat':
             print(f"   mgmt0 is NATed by QEMU (DHCP gives {vm_env(name, cfg)['SLIRP_NET'].rsplit('.', 1)[0]}.15, no address to set). "
                   "It reaches the internet and the other VM nodes. Web UI: https://<container IP> on the Docker host.")
@@ -895,6 +978,10 @@ def generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run
                 ],
                 'networks': vm_nets,
             }
+            if cfg['kind'] == 'vsrx':
+                compose['services'][device]['volumes'].append(
+                    {'type': 'bind', 'source': os.path.abspath(os.path.join('devices', device, 'juniper.conf')),
+                     'target': '/seed/juniper.conf', 'read_only': True})
             if cfg.get('publish'):
                 # optional host ports, e.g. ['8443:443']; the container forwards them into the VM
                 compose['services'][device]['ports'] = [str(x) for x in cfg['publish']]
@@ -1142,6 +1229,8 @@ def main():
             os.makedirs(os.path.join('devices', d, 'config'), exist_ok=True)
         if d in vm_nodes:
             os.makedirs(os.path.join('devices', d, 'data'), exist_ok=True)
+            if vm_nodes[d]['kind'] == 'vsrx':
+                seed_vsrx_config(d, vm_nodes[d], mgmt_net)
     generate_compose(devices, links, mgmt_net, volume_paths, ceos_image, dry_run=False,
                      vm_mgmt_subnet=topo.get('vm_mgmt_subnet'),
                      linux_nodes=linux_nodes, connections=connections, ports=ports,

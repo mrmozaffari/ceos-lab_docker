@@ -102,3 +102,21 @@ script runs. By hand: `docker exec -i <container> socat - UNIX-CONNECT:/tmp/vnc.
 `SLIRP_NET` .15, gateway .2, DNS .3) and NATs the VM out through the container, so the VM has internet access and
 no external DHCP server is needed. `HOSTFWD` (default `tcp::443-:443 tcp::22-:22`) forwards container ports
 into the VM, so the web UI answers on the container IP. Give every VM its own `SLIRP_NET`.
+
+## Juniper vSRX3
+
+Use `kind: vsrx` (taken from the file name when it contains `vsrx`). Data ports are `ge-0/0/0` to `ge-0/0/8`;
+`fxp0` is connected to management automatically, so do not list it.
+
+| VM NIC | vSRX interface | Container interface |
+|---|---|---|
+| 0 | fxp0 | management (`nat` or `macvlan`) |
+| 1 | ge-0/0/0 | link in the topology file |
+| 2 | ge-0/0/1 | link |
+| N+1 | ge-0/0/N | link |
+
+Defaults are 2 vCPU and 4096 MB. The generator writes `devices/<node>/juniper.conf` (host name, `admin` user, SSH,
+NETCONF, `fxp0` in `mgmt_junos`). It is put on a CD-ROM and attached on the **first boot only**, so later commits are
+kept. It has no security zones or policies: add them before expecting traffic to pass. `password:` and
+`startup_config:` (Junos curly-brace format, appended) can be set on the node. Rebuild the image after updating:
+`docker build -t qemu-node qemu-node`. Example: `topology-vsrx.yml`.
