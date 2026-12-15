@@ -9,7 +9,7 @@ vm_nodes:
     # mgmt: macvlan                # default is nat; macvlan puts fxp0 on a-135
     # mgmt_ip: <free a-135 address>
     # password: <lab password>
-  SRX2: junos-vsrx3-x86-64-25.2RZ-S2.2.qcow2
+  SRX2: junos-vsrx3-x86-64-25.2R2-S2.2.qcow2
 
 connections:
   - { device1: SRX1, intf1: ge-0/0/0, device2: LEAF1, intf2: Ethernet1 }
