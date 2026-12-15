@@ -120,3 +120,16 @@ NETCONF, `fxp0` in `mgmt_junos`). It is put on a CD-ROM and attached on the **fi
 kept. It has no security zones or policies: add them before expecting traffic to pass. `password:` and
 `startup_config:` (Junos curly-brace format, appended) can be set on the node. Rebuild the image after updating:
 `docker build -t qemu-node qemu-node`. Example: `topology-vsrx.yml`.
+
+## Aruba AOS-CX Switch Simulator
+
+The OVA is a tar file with a vmdk disk. Convert the disk to qcow2 once:
+
+```bash
+tar xf AOS-CX_Switch_Simulator_10_19_0002.ova
+qemu-img convert -p -O qcow2 arubaoscx-disk-image-*.vmdk /home/aoscx/arubaoscx-10.19.0002.qcow2
+```
+
+The kind is taken from the file name (`aoscx`, `aos-cx` or `arubaoscx`). Ports are `1/1/1` to `1/1/9`; `mgmt` is
+connected automatically. Defaults: 4 vCPU, 8192 MB, IDE disk. First login is `admin` with an empty password.
+Data ports need `no shutdown` (and `no routing` for a layer 2 port). Example: `topology-aoscx.yml`.

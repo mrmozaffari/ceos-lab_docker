@@ -1,0 +1,8 @@
+management_network: a-135
+image_dir: /home/aoscx
+
+vm_nodes:
+  CX1: arubaoscx-10.19.0002.qcow2
+
+connections:
+  - { device1: CX1, intf1: 1/1/1, device2: LEAF1, intf2: Ethernet1 }

@@ -301,15 +301,16 @@ def validate_vm_nodes(topo):
         labels = [i for c in topo['connections'] for d, i in conn_ends(c) if d == name]
         kind = VM_KINDS[cfg['kind']]
         for lbl in labels:
-            if lbl in ('mgmt0', 'fxp0'):
+            if lbl in ('mgmt', 'mgmt0', 'fxp0'):
                 raise ValueError(f"vm_nodes '{name}': {lbl} is connected to the management network automatically, remove it from the connections")
             if not kind['data_ports']:
                 raise ValueError(f"vm_nodes '{name}': an {cfg['kind']} only uses mgmt0, remove its connection ({lbl})")
             slot = vm_slot(lbl, cfg['kind'])
             if slot is None:
-                names = 'ge-0/0/0, ge-0/0/1 ...' if cfg['kind'] == 'vsrx' else 'wan0, lan0, wan1, lan1 ...'
+                names = {'vsrx': 'ge-0/0/0, ge-0/0/1 ...', 'aoscx': '1/1/1, 1/1/2 ...'}.get(
+                    cfg['kind'], 'wan0, lan0, wan1, lan1 ...')
                 raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is not valid, use {names}")
-            top = VSRX_MAX_SLOT if cfg['kind'] == 'vsrx' else VM_MAX_SLOT
+            top = {'vsrx': VSRX_MAX_SLOT, 'aoscx': AOSCX_MAX_SLOT}.get(cfg['kind'], VM_MAX_SLOT)
             if slot > top:
                 raise ValueError(f"vm_nodes '{name}': interface '{lbl}' is above the supported maximum (slot {slot} > {top})")
     return vm
@@ -608,7 +609,10 @@ VM_KINDS = {
     'ecv':          {'vcpu': 4, 'ram': 8192,  'data_ports': True},
     'orchestrator': {'vcpu': 4, 'ram': 16384, 'data_ports': False},
     'vsrx':         {'vcpu': 2, 'ram': 4096,  'data_ports': True},
+    'aoscx':        {'vcpu': 4, 'ram': 8192,  'data_ports': True},
 }
+# AOS-CX simulator: VM NIC 0 is mgmt, NIC 1 is 1/1/1, NIC 2 is 1/1/2 ...
+AOSCX_MAX_SLOT = 9
 # vSRX3: VM NIC 0 is fxp0, NIC 1 is ge-0/0/0, NIC 2 is ge-0/0/1 ...
 VSRX_MAX_SLOT = 9
 VSRX_DEFAULT_PASSWORD = 'admin@123'   # lab only, change with 'password:' on the node
@@ -665,10 +669,11 @@ def normalize_vm_nodes(topo):
         kind = cfg.get('kind')
         if not kind:
             low = str(cfg['image']).lower()
-            kind = ('vsrx' if 'vsrx' in low else 'orchestrator' if 'orchestrator' in low
+            kind = ('aoscx' if ('aoscx' in low or 'aos-cx' in low or 'arubaoscx' in low)
+                    else 'vsrx' if 'vsrx' in low else 'orchestrator' if 'orchestrator' in low
                     else 'ecv' if ('ecv' in low or 'ec-v' in low) else None)
             if not kind:
-                raise ValueError(f"vm_nodes '{name}': cannot tell the kind from the file name, add 'kind: ecv', 'kind: orchestrator' or 'kind: vsrx'")
+                raise ValueError(f"vm_nodes '{name}': cannot tell the kind from the file name, add 'kind: ecv', 'kind: orchestrator', 'kind: vsrx' or 'kind: aoscx'")
         if kind not in VM_KINDS:
             raise ValueError(f"vm_nodes '{name}': kind '{kind}' is not one of {', '.join(VM_KINDS)}")
         cfg['kind'] = kind
@@ -685,6 +690,9 @@ def vm_slot(label, kind='ecv'):
     if kind == 'vsrx':
         m = re.fullmatch(r'ge-0/0/(\d+)', str(label))
         return int(m.group(1)) + 1 if m else None
+    if kind == 'aoscx':
+        m = re.fullmatch(r'1/1/([1-9]\d*)', str(label))
+        return int(m.group(1)) if m else None
     m = re.fullmatch(r'(wan|lan)(\d+)', str(label))
     if not m:
         return None
@@ -695,6 +703,8 @@ def vm_slot(label, kind='ecv'):
 def vm_label(slot, kind='ecv'):
     if kind == 'vsrx':
         return 'fxp0' if slot == 0 else f'ge-0/0/{slot - 1}'
+    if kind == 'aoscx':
+        return 'mgmt' if slot == 0 else f'1/1/{slot}'
     if slot == 0:
         return 'mgmt0'
     return f"{'wan' if slot % 2 == 1 else 'lan'}{(slot - 1) // 2}"
@@ -722,7 +732,7 @@ def vm_env(device, cfg, ports=None):
         'PORT_MAP': ' '.join(f"{p}=eth{i+1}" for i, p in enumerate(ports)),
         'NIC_SLOTS': ' '.join(slots),
         'VM_KIND': cfg['kind'],
-        'VCPU': str(cfg.get('vcpu') or (kind['vcpu'] if vk == 'vsrx' else max(kind['vcpu'], top + 2))),
+        'VCPU': str(cfg.get('vcpu') or (kind['vcpu'] if vk in ('vsrx', 'aoscx') else max(kind['vcpu'], top + 2))),
         'RAM': str(cfg.get('ram') or kind['ram']),
         'MACHINE': str(cfg.get('machine', 'pc')),
     }
@@ -732,6 +742,8 @@ def vm_env(device, cfg, ports=None):
             env['HOSTFWD'] = ' '.join(str(x) for x in cfg['hostfwd'])
         elif vk == 'vsrx':
             env['HOSTFWD'] = VSRX_HOSTFWD
+    if vk == 'aoscx':
+        env['DISK_BUS'] = 'ide'
     if vk == 'vsrx':
         # config drive: juniper.conf on a CD-ROM, attached on the first boot only
         env.update({'USER_DATA': '/seed/juniper.conf', 'SEED_NAME': 'juniper.conf', 'SEED_ONCE': '1'})
@@ -812,6 +824,16 @@ def vm_first_boot_help(vm_nodes, ports, names, project):
                 print("   fxp0 is NATed by QEMU; SSH, HTTPS and NETCONF answer on the container IP.")
             for p in (ports or {}).get(name, []):
                 print(f"      {p} = VM NIC {vm_slot(p, 'vsrx')}")
+            print()
+            continue
+        if cfg['kind'] == 'aoscx':
+            print("   Log in as admin with an empty password, then set a new one.")
+            if cfg['mgmt'] == 'nat':
+                print("   mgmt gets its address by DHCP from QEMU; SSH and HTTPS answer on the container IP.")
+            else:
+                print("   Set the mgmt address inside the switch (interface mgmt / ip static ...).")
+            for p in (ports or {}).get(name, []):
+                print(f"      {p} = VM NIC {vm_slot(p, 'aoscx')}   (run 'no shutdown' on it)")
             print()
             continue
         if cfg['mgmt'] == 'nat':
